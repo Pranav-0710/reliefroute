@@ -129,6 +129,13 @@
   .inc-l2 .hi { color:var(--signal); }
   .inc-l3 { font-size:12px; color:var(--muted); margin-top:2px; }
   .inc .closebtn { margin-top:6px; }
+  details.tl { margin-top:4px; }
+  details.tl > summary { cursor:pointer; font-size:12px; color:var(--muted); min-height:28px; display:flex; align-items:center; text-decoration:underline; text-underline-offset:3px; }
+  .tl ol { list-style:none; margin:4px 0 6px; padding:0; border-left:1px solid var(--line-2); }
+  .tl li { position:relative; padding:3px 0 3px 12px; font-size:12px; line-height:1.45; }
+  .tl li::before { content:""; position:absolute; left:-3.5px; top:9px; width:6px; height:6px; background:var(--muted); }
+  .tl li.good::before { background:var(--road); } .tl li.bad::before { background:var(--hazard); } .tl li.agent::before { background:var(--signal); }
+  .tl time { font-family:var(--mono); color:var(--faint); margin-right:6px; }
   .incacts { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
   details.donegroup > summary { cursor:pointer; font:500 12px var(--sans); color:var(--muted); margin:14px 0 4px; min-height:var(--tap); display:flex; align-items:center; }
   .empty-state { color:var(--muted); font-size:13px; }
@@ -175,6 +182,8 @@
   #mapwrap.drilling { display:flex; flex-direction:column; }  /* the map makes room: the panel must not hide part of the city */
   #mapwrap.drilling #map { position:static; flex:1; min-height:0; height:auto; }
   #drill { order:2; background:var(--panel); border:1px solid var(--signal); padding:12px 14px; }
+  /* a drill is watched: the requests and their timelines take the place of controls that do nothing in it */
+  body.drilling #left .sec:has(#composer), body.drilling #apWhy, body.drilling .dispatch > .row, body.drilling #wave { display:none; }
   #drill .dh { display:flex; justify-content:space-between; gap:12px; font:600 12px var(--mono); color:var(--signal); letter-spacing:.06em; }
   #drill .dh span:last-child { color:var(--muted); font-weight:500; letter-spacing:0; }
   #drill h3 { margin:6px 0 2px; font:600 17px var(--sans); }
@@ -297,7 +306,7 @@
     .sample { min-height:44px; }
     .seg button { min-height:44px; padding:0 14px; }
     .modes { height:44px; } .mode { min-height:44px; }
-    details.more summary { min-height:44px; }
+    details.more summary, details.tl > summary { min-height:44px; }
     .ev { grid-template-columns:54px 74px minmax(0,1fr); padding:4px 12px; }
   }
 </style>
@@ -944,6 +953,44 @@ function setMode(m) {
 }
 document.querySelectorAll(".mode").forEach(b => b.onclick = () => setMode(b.dataset.mode));
 
+// the whole story of one request, from what the operation already records
+function timeline(i, st) {
+  const ev = [], add = (at, cls, text) => { if (at) ev.push({ at, cls, text }); };
+  add(i.reported_at, "", `Reported from ${i.source === "phone" ? "a phone" : "the console"}`);
+  const again = st.reports.filter(r => r.incidents.includes(i.id)).slice(i.reports > 1 ? 1 : st.reports.length);
+  for (const r of again) add(r.at, "", "Reported again: added to this request");
+  add(i.placed_at, "", "A coordinator set the place");
+  for (const p of (st.proposals || []).filter(p => (p.needs || []).includes(i.id))) {
+    const truck = (p.plans.find(x => x.stops.some(s => s.incident_id === i.id)) || {}).truck_id;
+    add(p.at, "agent", `Agent proposed ${p.id}${truck ? ` with ${truck}` : ", without a truck for this one"} (${p.trigger})`);
+    if (p.status !== "pending") add(p.decided_at, p.status === "approved" ? "good" : "bad",
+      `${p.id} ${p.status}${p.by && p.status !== "withdrawn" ? ` by ${p.by}` : ""}${p.reason ? `: ${p.reason}` : ""}`);
+  }
+  for (const r of st.routes) for (const s of r.stops.filter(s => s.incident_id === i.id)) {
+    const w = st.waves.find(w => w.n === r.wave);
+    add(r.created_at, w && w.by === AGENT ? "agent" : "good", `${s.qty} ${i.item} left on ${r.truck_id} (${r.id}, wave ${r.wave}${w && w.by === AGENT ? ", sent by the agent" : ""})`);
+    for (const x of (r.reroutes || []).filter(x => !s.at || x.at <= s.at))
+      if (!x.dropped.includes(s.n)) add(x.at, "agent", `${r.truck_id} rerouted around ${x.hazards.join(", ")}: ${x.km_before} km left became ${x.km_after} km`);
+    const late = (r.late_reports || []).find(x => x.n === s.n);
+    if (s.status !== "pending") add(s.at, s.status === "delivered" ? "good" : "bad",
+      { delivered: `${s.delivered_qty} of ${s.qty} delivered by ${r.truck_id}`, failed: `${r.truck_id} could not deliver`, blocked: `Road blocked for ${r.truck_id}`,
+        skipped: `${r.truck_id} did not reach it`, unreachable: `No road left for ${r.truck_id}` }[s.status] + (s.note ? `: ${s.note}` : ""));
+    if (late) { add(late.at, "bad", `Late report from ${r.truck_id}: ${late.outcome}`); add(late.settled_at, "", `Late report settled: ${late.settled}`); }
+  }
+  add(i.closed_at, "", "Closed by a coordinator");
+  if (i.status === "delivered") add(i.delivered_at, "good", `Served ${Math.max(1, Math.round((i.delivered_at - i.reported_at) / 60))} min after it was reported`);
+  return ev.map((e, k) => [e, k]).sort((a, b) => a[0].at - b[0].at || a[1] - b[1])
+    .map(([e]) => `<li class="${e.cls}"><time>${hhmm(e.at)}</time>${esc(e.text)}</li>`).join("");
+}
+let queueShown = "", doneOpen = false;
+const openTl = new Set();  // what the coordinator opened stays open through the 5 s refresh
+document.addEventListener("toggle", e => {
+  const d = e.target;
+  if (!d.isConnected || !d.classList) return;
+  if (d.classList.contains("tl")) openTl[d.open ? "add" : "delete"](d.dataset.tl);
+  if (d.classList.contains("donegroup")) doneOpen = d.open;
+}, true);
+
 function incLine(i) {
   const w = mins(i.reported_at);
   const amount = i.status === "waiting" && i.qty !== i.requested ? `${i.qty} of ${i.requested}` : i.requested;
@@ -962,7 +1009,8 @@ function incLine(i) {
     `<div class="inc-l2"><span class="num">${amount}</span> ${esc(i.item)} · <span class="${i.urgency >= 4 ? "hi" : ""}">urgency ${i.urgency}/5</span>${i.reports > 1 ? ` · ${i.reports} reports` : ""}</div>` +
     (extra ? `<div class="inc-l3">${extra}</div>` : "") + hold +
     (me.coordinator && needsPlace ? `<button class="btn sm closebtn" data-place="${esc(i.id)}" aria-label="Set the place of request ${esc(i.id)}">Set place on map</button> ` : "") +
-    (canClose ? `<button class="btn sm closebtn" data-close="${esc(i.id)}" aria-label="Close request ${esc(i.id)} in ${esc(i.zone)}">Close request</button>` : "") + `</div></div>`;
+    (canClose ? `<button class="btn sm closebtn" data-close="${esc(i.id)}" aria-label="Close request ${esc(i.id)} in ${esc(i.zone)}">Close request</button>` : "") +
+    `<details class="tl" data-tl="${esc(i.id)}" ${openTl.has(i.id) ? "open" : ""}><summary>Timeline<span class="sr-only"> of ${esc(i.id)} ${esc(i.zone)}</span></summary><ol>${timeline(i, ops)}</ol></details></div></div>`;
 }
 
 function emptyState() {
@@ -992,10 +1040,11 @@ function renderOps(st, s) {
     (rank[a.status] ? b.reported_at - a.reported_at : b.urgency - a.urgency || a.reported_at - b.reported_at));
   const waiting = list.filter(i => i.status === "waiting"), road = list.filter(i => i.status === "en_route"), done = list.filter(i => rank[i.status] >= 2);
   const head = (t, n) => n ? `<div class="grouphead"><span>${t}</span><span class="num">${n}</span></div>` : "";
-  $("queueList").innerHTML = !list.length && !st.routes.length ? emptyState()
+  const queue = !list.length && !st.routes.length ? emptyState()
     : head("Waiting, most urgent first", waiting.length) + waiting.map(incLine).join("") +
       head("On the road", road.length) + road.map(incLine).join("") +
-      (done.length ? `<details class="donegroup"><summary>Done · ${done.length}</summary>${done.slice(0, 60).map(incLine).join("")}</details>` : "");
+      (done.length ? `<details class="donegroup" ${doneOpen ? "open" : ""}><summary>Done · ${done.length}</summary>${done.slice(0, 60).map(incLine).join("")}</details>` : "");
+  if (queue !== queueShown) $("queueList").innerHTML = queueShown = queue;  // unchanged: keep focus and selection
   $("queueCount").textContent = list.length ? `${list.length} total` : "";
   $("queueList").setAttribute("aria-busy", "false");
   const lowStock = st.depots.reduce((n, d) => n + ITEMS.filter(i => (d.stock[i] || 0) < 100).length, 0);
@@ -1551,7 +1600,7 @@ $("drillExit").onclick = exitDrill;
 document.addEventListener("click", e => {
   const b = e.target.closest("[data-drill]");
   if (b) { e.stopImmediatePropagation(); startDrill(b); return; }
-  if (!drill || e.target.closest("#drill, .sidetabs, #logpanel, #howBtn, dialog, .toast, summary")) return;
+  if (!drill || e.target.closest("#drill, .sidetabs, #logpanel, #howBtn, dialog, .toast, summary, .tl")) return;
   if (e.target.closest(".mode")) { exitDrill(); return; }
   if (!e.target.closest("button, a, input, label")) return;
   e.preventDefault(); e.stopImmediatePropagation();

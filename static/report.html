@@ -80,6 +80,8 @@
   button.send { background:var(--signal) !important; color:var(--signal-ink) !important; font-weight:700 !important; letter-spacing:.01em; }
   .tile { border-width:1px !important; } .tile.on { border-width:2px !important; }
   textarea { border-width:1px !important; }
+  .discard { min-height:44px; padding:0 14px; background:none; border:1px solid var(--bad); color:var(--bad); font:500 15px "IBM Plex Sans", sans-serif; cursor:pointer; }
+  .card.warn { border-left:5px solid var(--signal) !important; }
   .card.ok { border-left:5px solid var(--ok) !important; } .card.bad { border-left:5px solid var(--bad) !important; }
 </style>
 </head>
@@ -104,6 +106,7 @@
   </form>
 
   <div id="result" aria-live="polite"></div>
+  <div id="saved" class="mine"></div>
   <div id="mine" class="mine"></div>
 
   <footer>Location is used only to place your report on the dispatch map. <a href="/">Coordinator console</a></footer>
@@ -206,47 +209,131 @@ async function shrinkImage(file, max = 1600) {
 
 function show(cls, html) { $("result").innerHTML = `<div class="card ${cls}">${html}</div>`; $("result").scrollIntoView({ behavior: smooth() }); }
 
+// ---- saved reports: everything is kept on this phone first, so no signal never loses a photo or a voice note --------
+const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
+let db = null;
+const openDb = () => db ||= new Promise((ok, bad) => {
+  const r = indexedDB.open("reliefroute", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("reports", { keyPath: "id" });
+  r.onsuccess = () => ok(r.result); r.onerror = () => { db = null; bad(r.error); };
+});
+async function saved(mode, run) {
+  const tx = (await openDb()).transaction("reports", mode), req = run(tx.objectStore("reports"));
+  return new Promise((ok, bad) => { tx.oncomplete = () => ok(req.result); tx.onerror = tx.onabort = () => bad(tx.error); });
+}
+const allSaved = () => saved("readonly", s => s.getAll()).catch(() => []);
+const drop = id => saved("readwrite", s => s.delete(id)).catch(() => {});
+
+async function showSaved() {
+  const list = await allSaved();
+  $("saved").innerHTML = list.length ? `<h2>Waiting to be sent</h2><p class="hint">Saved on this phone. They are sent when this page is open and there is signal.</p>` +
+    list.map(r => `<div class="card"><b>${esc((r.text || (r.audio ? "Voice note" : "Photo")).slice(0, 90))}</b>` +
+      `<p class="hint">${new Date(r.at).toLocaleString([], { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" })}${r.photo ? " · photo" : ""}${r.audio ? " · voice note" : ""}</p>` +
+      `<button type="button" class="discard" data-drop="${esc(r.id)}">Delete this report</button></div>`).join("") : "";
+}
+$("saved").addEventListener("click", async e => {
+  const b = e.target.closest("[data-drop]");
+  if (b && confirm("Delete this unsent report?")) { await drop(b.dataset.drop); showSaved(); }
+});
+
+// The same id on every try: the server answers a repeat with the first result instead of making a second request.
+async function post(rec) {
+  const fd = new FormData();
+  fd.append("text", rec.text); fd.append("source", "phone"); fd.append("rid", rec.id);
+  fd.append("age_min", Math.round((Date.now() - rec.at) / 60000));
+  if (rec.coords) { fd.append("lat", rec.coords.lat); fd.append("lng", rec.coords.lng); }
+  if (rec.photo) fd.append("image", rec.photo, "photo.jpg");
+  if (rec.audio) fd.append("audio", rec.audio, rec.audio.type === "audio/wav" ? "voice.wav" : "voice.webm");
+  const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 60000);
+  try {
+    let r;
+    try { r = await fetch("/api/reports", { method: "POST", body: fd, signal: abort.signal }); }
+    catch (err) { throw Object.assign(new Error(err.name === "AbortError" ? "The connection is too slow right now." : "There is no signal right now."), { keep: true }); }
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) return body;
+    const later = r.status === 429 || r.status >= 500;
+    throw Object.assign(new Error(later ? "The server is busy." : body.detail || `Server error ${r.status}`),
+      { keep: later, wait: Math.max(30, +r.headers.get("Retry-After") || 0) });
+  } finally { clearTimeout(timer); }
+}
+
+function clearForm() {
+  $("form").reset(); $("text").value = ""; recBlob = null; coords = null;
+  ["photoTile", "recTile", "gpsTile"].forEach(id => { $(id).classList.remove("on"); $(id).removeAttribute("aria-pressed"); });
+  $("recTile").setAttribute("aria-pressed", "false"); $("gpsTile").setAttribute("aria-pressed", "false");
+  $("photoState").textContent = "Camera"; $("recState").textContent = "Tap to record"; $("gpsState").textContent = "Share GPS";
+  try { localStorage.removeItem(DRAFT); } catch {}
+}
+
+function received(body) {
+  const items = body.incidents.map(i => `<li>${esc(i.zone)}: ${i.requested} ${esc(i.item)}, urgency ${i.urgency} of 5${i.located_by === "gps" ? " · placed by your GPS" : ""}</li>`).join("") +
+    body.merged.map(i => `<li>${esc(i.zone)}: ${esc(i.item)} was already reported by others (${i.reports} reports); yours is added to it</li>`).join("");
+  const n = body.incidents.length + body.merged.length;
+  show("ok", `<h2>Received · ${n} request${n === 1 ? "" : "s"}</h2>` +
+    (items ? `<ul>${items}</ul>` : `<p>No specific supplies were recognised. The desk can still read your message.</p>`) +
+    (body.intake.hazards.length ? `<p>Road hazards noted: ${body.intake.hazards.map(h => esc(h.label)).join(", ")}</p>` : "") +
+    `<a class="track" href="${esc(body.track_url)}">Track this request</a>` +
+    `<button type="button" id="again">Send another report</button>`);
+  $("again").onclick = () => { $("result").innerHTML = ""; window.scrollTo({ top: 0, behavior: smooth() }); $("text").focus(); };
+}
+
+let sending = false, notBefore = 0;
+async function sendSaved() {  // oldest first, one at a time
+  if (sending || !navigator.onLine || Date.now() < notBefore) return;
+  sending = true;
+  try {
+    for (const rec of (await allSaved()).sort((x, y) => x.at - y.at)) {
+      try {
+        const body = await post(rec);
+        await drop(rec.id); saveMine(body); received(body);
+      } catch (err) {
+        if (err.keep) { notBefore = Date.now() + (err.wait || 30) * 1000; break; }
+        await drop(rec.id);
+        show("bad", `<h2>A saved report was refused</h2><p>${esc(err.message)}</p><p>It said: "${esc(rec.text.slice(0, 200))}". Please write it again.</p>`);
+      }
+      await showSaved();
+    }
+  } finally { sending = false; }
+}
+
 $("form").onsubmit = async e => {
   e.preventDefault();
   if (recorder && recorder.state === "recording") { show("bad", "<h2>Stop the recording first</h2><p>Tap Voice again to stop.</p>"); return; }
   if (!$("text").value.trim() && !$("photo").files[0] && !recBlob) { show("bad", "<h2>Nothing to send yet</h2><p>Type what is needed, or add a photo or a voice note.</p>"); $("text").focus(); return; }
-  if (!navigator.onLine) { show("bad", "<h2>No signal</h2><p>Your text is saved on this phone. Send again when you have signal.</p>"); return; }
-  if (locating) { $("send").disabled = true; $("send").textContent = "Getting your location…"; await locating; }
-  const fd = new FormData();
-  fd.append("text", $("text").value);
-  fd.append("source", "phone");
-  if (coords) { fd.append("lat", coords.lat); fd.append("lng", coords.lng); }
-  if ($("photo").files[0]) fd.append("image", await shrinkImage($("photo").files[0]));
-  if (recBlob) fd.append("audio", recBlob, recBlob.type === "audio/wav" ? "voice.wav" : "voice.webm");
-  $("send").disabled = true; $("send").textContent = "Sending… reading your report takes about 15 s";
-  const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 45000);
+  $("send").disabled = true;
+  if (locating) { $("send").textContent = "Getting your location…"; await locating; }
+  const rec = { id: newId(), at: Date.now(), text: $("text").value, coords, audio: recBlob,
+                photo: $("photo").files[0] ? await shrinkImage($("photo").files[0]) : null };
+  const kept = await saved("readwrite", s => s.put(rec)).then(() => true, () => false);  // private windows may refuse
+  const busy = sending;  // an older report is on its way: this one follows it
+  sending = true;
+  $("send").textContent = "Sending… reading your report takes about 15 s";
   try {
-    const r = await fetch("/api/reports", { method: "POST", body: fd, signal: abort.signal });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.detail || `Server error ${r.status}`);
-    const items = body.incidents.map(i => `<li>${esc(i.zone)}: ${i.qty} ${esc(i.item)}, urgency ${i.urgency} of 5${i.located_by === "gps" ? " · placed by your GPS" : ""}</li>`).join("") +
-      body.merged.map(i => `<li>${esc(i.zone)}: ${esc(i.item)} was already reported by others (${i.reports} reports); yours is added to it</li>`).join("");
-    const n = body.incidents.length + body.merged.length;
-    show("ok", `<h2>Received · ${n} request${n === 1 ? "" : "s"}</h2>` +
-      (items ? `<ul>${items}</ul>` : `<p>No specific supplies were recognised. The desk can still read your message.</p>`) +
-      (body.intake.hazards.length ? `<p>Road hazards noted: ${body.intake.hazards.map(h => esc(h.label)).join(", ")}</p>` : "") +
-      `<a class="track" href="${esc(body.track_url)}">Track this request</a>` +
-      `<button type="button" id="again">Send another report</button>`);
-    saveMine(body);
-    try { localStorage.removeItem(DRAFT); } catch {}
-    $("again").onclick = () => {
-      $("form").reset(); $("text").value = ""; recBlob = null; coords = null; $("result").innerHTML = "";
-      ["photoTile", "recTile", "gpsTile"].forEach(id => { $(id).classList.remove("on"); $(id).removeAttribute("aria-pressed"); });
-      $("recTile").setAttribute("aria-pressed", "false"); $("gpsTile").setAttribute("aria-pressed", "false");
-      $("photoState").textContent = "Camera"; $("recState").textContent = "Tap to record"; $("gpsState").textContent = "Share GPS";
-      window.scrollTo({ top: 0, behavior: smooth() }); $("text").focus();
-    };
+    if (!navigator.onLine) throw Object.assign(new Error("There is no signal right now."), { keep: true });
+    if (busy && kept) throw Object.assign(new Error("An earlier report is being sent first."), { keep: true });
+    const body = await post(rec);
+    await drop(rec.id); clearForm(); saveMine(body); received(body);
   } catch (err) {
-    const slow = err.name === "AbortError";
-    show("bad", `<h2>Not sent</h2><p>${slow ? "The connection is too slow right now." : esc(err.message)}</p>` +
-      `<p>Your text is saved on this phone. Try again when you have signal.${$("photo").files[0] || recBlob ? " Your photo and voice note are still attached while this page stays open." : ""}</p>`);
-  } finally { clearTimeout(timer); $("send").disabled = false; $("send").textContent = "Send report"; }
+    if (err.keep && kept) {
+      notBefore = Date.now() + (err.wait || 0) * 1000;
+      clearForm();
+      show("warn", `<h2>Saved on this phone</h2><p>${esc(err.message)} Your report${rec.photo || rec.audio ? ", with its photo or voice note," : ""} is sent by itself ` +
+        `when there is signal and this page is open. You can close the page and open it again later.</p>`);
+    } else {
+      await drop(rec.id);
+      show("bad", `<h2>Not sent</h2><p>${esc(err.message)}</p><p>Your text is still here. Try again.</p>`);
+    }
+  } finally {
+    if (!busy) sending = false;
+    $("send").disabled = false; $("send").textContent = "Send report"; showSaved();
+  }
 };
+
+showSaved().then(sendSaved);
+addEventListener("online", () => { notBefore = 0; sendSaved(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) sendSaved(); });
+setInterval(() => { if (!document.hidden) sendSaved(); }, 15000);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 </script>
 </body>
 </html>

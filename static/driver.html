@@ -457,6 +457,7 @@ document.addEventListener("visibilitychange", () => {
 
 load();
 setInterval(() => { if (!document.hidden) load(); }, 15000);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});  // this page opens without signal too
 </script>
 </body>
 </html>

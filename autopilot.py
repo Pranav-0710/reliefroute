@@ -97,7 +97,7 @@ _light = ops.light_plans
 
 def _expire(st, now):
     for p in _lapsed(st, now):
-        p.update(status="expired", plans=_light(p["plans"]))
+        p.update(status="expired", decided_at=p["expires_at"], plans=_light(p["plans"]))
         st["autopilot"]["dirty"] = st["autopilot"]["dirty"] or f"{p['id']} expired unanswered"
 
 

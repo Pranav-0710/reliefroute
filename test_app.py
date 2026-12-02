@@ -1862,3 +1862,73 @@ def test_the_drill_runs_the_real_loop_without_touching_the_operation(monkeypatch
     assert total == 3 * 4 * ops.OPS_STOCK - last["summary"]["units_delivered"]
     assert [c.post("/api/drill").status_code for _ in range(6)][-1] == 429
     main._hits.clear()
+
+
+# ---- reports saved on the phone, offline pages, timeline data --------------------------------------------
+def test_a_report_sent_again_by_a_phone_that_heard_no_answer_counts_once(monkeypatch):
+    import main
+    import ops
+
+    main._hits.clear()
+    c, rid, reads, real = TestClient(main.app), "ab" * 16, [], agent.intake
+    monkeypatch.setattr(agent, "intake", lambda *a, **k: (reads.append(1), real(*a, **k))[1])
+
+    def send(text, rid=rid):
+        return c.post("/api/reports", data={"text": text, "source": "phone", "rid": rid}).json()
+    first = send("40 blankets needed")  # no place named: these are never merged, so a copy would be a second request
+    again = send("40 blankets needed")
+    assert again["track"] == first["track"] and [i["id"] for i in again["incidents"]] == ["I1"] and len(reads) == 1
+    assert len(ops.load()["incidents"]) == 1 and len(ops.load()["reports"]) == 1
+    # both copies read at the same time: the second one is recognised when it is written
+    out = ops.add_report({"summary": "", "hazards": [], "needs": [agent._clean_need({"item": "blankets", "qty": 40})]}, rid=rid)
+    assert out["track"] == first["track"] and len(ops.load()["incidents"]) == 1
+    send("food needed in Adyar", rid="cd" * 16)
+    other = send("food needed in Adyar", rid="ef" * 16)
+    assert other["merged"] and send("food needed in Adyar", rid="ef" * 16)["merged"] == other["merged"]
+    assert ops._find(ops.load()["incidents"], "id", "I2")["reports"] == 2
+    assert len({send("10 food packets", rid="x")["track"] for _ in range(2)}) == 2  # not an id: two reports
+    assert rid not in c.get("/api/ops").text and rid not in c.get("/api/ops/export?format=json").text
+    main._hits.clear()
+
+
+def test_a_report_that_waited_for_signal_is_as_old_as_the_need(monkeypatch):
+    import ops
+
+    clock = _clock(monkeypatch)
+    for zone, age in (("Adyar", 90), ("Ennore", 10**9), ("Porur", -50)):
+        ops.add_report({"summary": "t", "hazards": [], "needs": [_need(zone, "food", 60, 2)]}, age_min=age)
+    adyar, ennore, porur = ops.load()["incidents"]
+    assert (clock[0] - adyar["reported_at"], clock[0] - ennore["reported_at"], porur["reported_at"]) == (5400, ops.DUP_WINDOW_S, clock[0])
+    assert ops.aged_urgency(adyar) == 3
+
+
+def test_the_service_worker_may_serve_the_offline_pages():
+    import main
+
+    r = TestClient(main.app).get("/sw.js")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/javascript") and r.headers["cache-control"] == "no-cache"
+    assert "/api/" not in r.text  # answers with people's data are never kept
+    for page in ("/report", "/driver/app"):
+        assert page in r.text and TestClient(main.app).get(page).status_code == 200
+
+
+def test_decisions_carry_their_time_for_the_timeline(monkeypatch):
+    import autopilot
+    import ops
+
+    clock = _clock(monkeypatch)
+    autopilot.configure("propose")
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60, 5)]})
+    autopilot.tick()
+    clock[0] += autopilot.PROPOSAL_TTL_S + 60
+    autopilot.tick()
+    clock[0] += 5
+    ops.run_wave()
+    p1, p2 = ops.load()["proposals"]
+    assert p1["decided_at"] == p1["expires_at"] and (p2["status"], p2["decided_at"]) == ("withdrawn", clock[0])
+    assert "I1" in p2["needs"] and p2["plans"][0]["stops"][0]["incident_id"] == "I1"
+    ops.add_report({"summary": "t", "hazards": [], "needs": [agent._clean_need({"item": "food"})]})
+    ops.place_incident("I2", 13.0, 80.2)
+    ops.close_incident("I2")
+    i2 = ops._find(ops.load()["incidents"], "id", "I2")
+    assert i2["placed_at"] == i2["closed_at"] == clock[0]

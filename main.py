@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -237,6 +238,12 @@ def reporter_page():
     return FileResponse(STATIC / "report.html")
 
 
+@app.get("/sw.js")
+def service_worker():
+    """At the root, so that it may serve /report and /driver/... without signal."""
+    return FileResponse(STATIC / "sw.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/driver/{token}")
 def driver_page(token: str):
     return FileResponse(STATIC / "driver.html")
@@ -249,10 +256,17 @@ def track_page(token: str):
 
 @app.post("/api/reports")
 async def submit_report(request: Request, text: str = Form(""), source: str = Form("console"),
-                        lat: str = Form(""), lng: str = Form(""),
+                        lat: str = Form(""), lng: str = Form(""), rid: str = Form(""), age_min: int = Form(0),
                         image: UploadFile | None = File(None), audio: UploadFile | None = File(None)):
-    """A field report from the console or the phone page: intake, then queue (or merge) as incidents."""
+    """A field report from the console or the phone page: intake, then queue (or merge) as incidents.
+
+    rid: the phone's own random id of this report. A phone that never heard our answer sends the report again;
+    the same id then gets the first result. age_min: how long the report waited on the phone for signal."""
     check_rate(request, "report")
+    rid = rid if re.fullmatch(r"[0-9a-f]{32}", rid) else ""
+    repeat = await run_in_threadpool(ops.repeated_report, rid) if rid else None
+    if repeat:
+        return _report_out(repeat, {"summary": "", "language": "", "needs": [], "hazards": []}, [], [], repeat["ops"], request)
     img, aud = await _media(image, "image"), await _media(audio, "audio")
     if not (text.strip() or img or aud):
         raise HTTPException(400, detail="Send some text, a photo or a voice note.")
@@ -263,12 +277,16 @@ async def submit_report(request: Request, text: str = Form(""), source: str = Fo
     except ValueError:
         coords = None
     out = await run_in_threadpool(ops.add_report, report, "phone" if source == "phone" else "console", coords,
-                                  client=client_ip(request))
+                                  client=client_ip(request), rid=rid, age_min=age_min)
     st, rerouted = out["ops"], []
     if out["confirmed"]:  # a second report confirmed a hazard: trucks heading into it get new routes
         rr = await run_in_threadpool(ops.reroute_affected, out["confirmed"])
         heals += rr["heals"]
         rerouted, st = rr["rerouted"], ops.load()
+    return _report_out(out, report, heals, rerouted, st, request)
+
+
+def _report_out(out, report, heals, rerouted, st, request):
     return {"incidents": out["incidents"], "merged": [ops.merged_view(i) for i in out["merged"]], "track": out["track"],
             "track_url": f"/track/{out['track']}", "intake": report, "heals": heals,
             "confirmed": out["confirmed"], "unconfirmed": out["hazards"], "rerouted": rerouted,

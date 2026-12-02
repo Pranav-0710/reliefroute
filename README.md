@@ -25,7 +25,7 @@ Built for the Agent Wars challenge at GDG DevFest 2026.
 | Source | https://github.com/Pranav-0710/reliefroute |
 | Architecture details | [docs/architecture.md](docs/architecture.md) |
 
-![ReliefRoute operations console](docs/screenshot.png)
+![Console during a drill: a truck rerouted around a confirmed flood, with the timeline of one request](docs/screenshot.png)
 
 ---
 
@@ -144,12 +144,13 @@ flowchart LR
     Q --> T["Reporter<br/>/track/link"]
 ```
 
-<img src="docs/driver.png" width="280" align="right" alt="Driver page: the road route goes around a blocked bridge on the way to Velachery">
+<img src="docs/driver.png" width="280" align="right" alt="Driver page after a reroute: the new road route goes around a blocked bridge on the way to Velachery">
 
 - **Reports** from the phone page and the console go through the same multimodal intake.
   - A phone's GPS position, when inside Chennai, replaces the coordinates guessed from the text, unless it is more than 4 km from the place the report names: then the report is about somewhere else, and the named place counts. A hazard with no named place ("the road here is flooded") is put at the phone's position.
   - A need is merged into an open request when the item is the same, the place is the same and it was reported in the last 12 hours. "Same place" means within 0.5 km when both positions are GPS. When a position was guessed from a place name, which is only precise to the locality, the same locality (or within 1.5 km) is enough. The larger quantity and the higher urgency win, so two people describing one camp never send two trucks.
   - Every report gets a tracking link that shows the reporter only their own requests.
+  - The report page opens without signal once a phone has visited it. A report is kept on the phone first, with its photo, voice note and position, and is sent when the page is open and there is signal. Each report has its own id, so one sent twice because the answer got lost still counts once, and the waiting time counts from when it was written.
   - The report text reaches Gemini as data, separate from the instructions, so a report cannot rewrite them. One report adds at most 6 needs and 3 hazards. A request that names no known place is listed as "location unknown": it is not drawn on the map, not merged, and no wave includes it until a coordinator uses **Set place on map**.
   - A hazard from a single report starts **unconfirmed**: it is shown, but routes do not avoid it until a second source confirms it: a report from a different client address (within 1 km; addresses are kept only as salted hashes), a driver or a coordinator. One false report, or one phone repeating it, cannot wall off part of the city.
 - **A wave** plans over every waiting incident, using only the trucks that are free, their own capacities and the depots' current stock.
@@ -164,7 +165,7 @@ flowchart LR
 
   When the last stop is recorded, the route closes. Undelivered relief goes back into the queue and unused cargo back into stock. Every update carries the phone's GPS position, so the server knows where the truck is.
 
-  Updates are saved on the phone first and stay saved through no signal, rate limits and server errors, with retries. Each one names the route it belongs to, so an update that arrives late can never land on the truck's next route. If the server already gave up on that stop (route recalled, stop cut off), the update becomes a **late report**, and the coordinator is told. A reported delivery puts the request **on hold**, so no truck goes to people who may already be served. The coordinator then chooses **It was delivered** (the units count as delivered and leave stock) or **Send a truck** (the request is ready to dispatch again).
+  The driver page also reopens without signal, with the last known route. Updates are saved on the phone first and stay saved through no signal, rate limits and server errors, with retries. Each one names the route it belongs to, so an update that arrives late can never land on the truck's next route. If the server already gave up on that stop (route recalled, stop cut off), the update becomes a **late report**, and the coordinator is told. A reported delivery puts the request **on hold**, so no truck goes to people who may already be served. The coordinator then chooses **It was delivered** (the units count as delivered and leave stock) or **Send a truck** (the request is ready to dispatch again).
 - **Live rerouting.** When a road is cut (a driver reports it blocked, or a reported hazard is confirmed), every truck on the road whose remaining route passes through it gets a new road route around it, starting from its last known position. A stop no road reaches any more is marked cut off: its request goes back to the queue and its cargo stays on the truck until the route closes. If the router cannot answer, the route is kept and the driver is warned instead. Rerouting that could not be finished (router down, more than 5 trucks, a timeout) is remembered and tried again about a minute later, up to 5 times, by the next driver's page or agent tick. The driver's page vibrates and shows **Route changed** with the extra distance; ETAs move with the new route, on the tracking page too.
 - **Autopilot.** Off by default. In **Propose** mode the agent decides when a wave is worth sending: an urgent request (urgency 4 or more) it has not planned for yet, a request that has waited 30 minutes, or a change in the field (a truck came back, a stop failed, a road was cut). It plans the wave, shows it as a proposal (routes on the map, why now, why this strategy) and waits; a coordinator approves or rejects it, and a rejection's reason becomes a lesson. A proposal expires after 10 minutes, because trucks and requests move on. **Auto** mode sends waves itself and is only available after a coordinator has approved one proposal. The agent never plans twice within 2 minutes or while a proposal is waiting. It runs on a tick: the coordinator console sends one every 15 seconds while it is open, and any scheduler can call `POST /api/agent/tick` with the `X-Agent-Secret` header set to `AGENT_TICK_SECRET`. A lease in the operation document stops two server instances from planning at once.
 - **The feedback loop** turns every closed route into learning:
@@ -177,6 +178,9 @@ flowchart LR
 - **Stock forecast.** From the units requested over the last 6 hours, the console data and the situation report say how many hours each item's total stock will last, soonest first. This is in addition to the fixed "under 100 units" alert.
 - **After-action export.** Coordinators can download every stop as CSV, or the whole operation as JSON, without tokens or links. `/api/metrics` shows counts only, for anyone.
 - **The tracking page speaks English, Tamil and Hindi.** It picks the phone's language and has a switch; the wording is a first draft that a native speaker should check.
+- **The timeline** under each request in the console tells its whole story: reports, the agent's proposals and what people decided, trucks, reroutes, deliveries and problems, and how long it took.
+
+  <img src="docs/timeline.png" width="307" alt="Timeline of a request: reported, proposed, approved, rerouted, failed once, planned again by the agent, delivered after 119 minutes">
 - **The situation report** summarises the operation: priorities, trucks out, blocked roads, stock alerts and recommended actions.
   - Gemini writes it from the live data only.
   - Stock alerts are always computed exactly (items under 100 units) rather than left to Gemini.
@@ -385,7 +389,7 @@ Open http://localhost:8080.
 pytest -q
 ```
 
-The 86 tests run without network access or an API key. Gemini, the road router and Firebase sign-in are replaced by fakes. The OpenEnv test is skipped if the `openenv` package isn't installed. They cover:
+The 90 tests run without network access or an API key. Gemini, the road router and Firebase sign-in are replaced by fakes. The OpenEnv test is skipped if the `openenv` package isn't installed. They cover:
 - the simulator contract and truck rules: capacity, stop order, arrival times, a full fleet
 - recovery after a blocked route
 - guardrail repair
@@ -427,6 +431,8 @@ The 86 tests run without network access or an API key. Gemini, the road router a
   - rerouting computed again when the route changes meanwhile, and finished later when the router was down or too many trucks were affected
   - a phone far from the place it names, hazards without a place, polls sharing Firestore reads, and mangled links
   - the drill running the real loop without touching the operation
+  - a report sent again by a phone that heard no answer counting once, and one that waited for signal being as old as the need
+  - the service worker keeping page shells only
 - the full web flow
 
 ## Use it from another agent (MCP)
@@ -483,7 +489,8 @@ reliefroute = McpToolset(connection_params=StreamableHTTPConnectionParams(url="h
 | `POST` | `/mcp` | MCP JSON-RPC endpoint |
 | `GET` | `/api/config`, `/api/me` | Sign-in configuration for the browser; whether the caller is a coordinator |
 | `GET` | `/report` | Field reporter phone page |
-| `POST` | `/api/reports` | Multipart form: `text`, optional `image`, `audio`, `lat`, `lng`, `source`. Adds or merges incidents and returns a `track_url`. |
+| `GET` | `/sw.js` | Service worker: opens the report and driver pages without signal |
+| `POST` | `/api/reports` | Multipart form: `text`, optional `image`, `audio`, `lat`, `lng`, `source`, `rid` (the phone's id of this report, 32 hex digits: a repeat returns the first result) and `age_min` (how long it waited for signal). Adds or merges incidents and returns a `track_url`. |
 | `GET` | `/api/ops` | Operation state and summary figures. Driver links only for coordinators. |
 | `POST` | `/api/ops/wave` | Plans and sends out one wave over all waiting incidents (coordinator). 409 if nothing is waiting or no truck is free. |
 | `POST` | `/api/ops/sitrep` | Situation report as text plus structured sections (coordinator) |
@@ -549,6 +556,8 @@ Over a limit, the server returns HTTP 429 with a `Retry-After` header.
 | `static/index.html` | The coordinator console with Operations and Simulator tabs (single file, no build step) |
 | `static/report.html`, `static/track.html` | The field reporter phone page and the reporter's status page |
 | `static/driver.html` | The driver's route page |
+| `static/sw.js` | Service worker for opening the report and driver pages without signal |
+| `.github/workflows/tick.yml` | Calls the agent tick every 5 minutes once it is configured |
 | `test_app.py` | Automated tests |
 | `Dockerfile` | Container image for Cloud Run or any container host |
 | `docs/architecture.md` | Diagrams and technical reference |
@@ -573,6 +582,12 @@ To turn on coordinator sign-in:
 3. Under **Project settings → General → Your apps**, register a web app and copy its `apiKey`.
 4. Set `FIREBASE_WEB_API_KEY` to that key and `COORDINATOR_EMAILS` to the coordinators' Google accounts.
 
+To keep the autopilot working while no console is open, with the workflow in `.github/workflows/tick.yml`:
+1. Make up a long random value, for example with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+2. On the server, set it as the environment variable `AGENT_TICK_SECRET` and redeploy.
+3. On GitHub, under **Settings → Secrets and variables → Actions**, add it as the secret `AGENT_TICK_SECRET`, and add the variable `AUTOPILOT_URL` with the site's address.
+4. Under **Actions → Autopilot tick**, choose **Run workflow** to test it. Deleting the variable turns it off again.
+
 To run on Google Cloud Run instead, use the included Dockerfile. This needs a project with billing enabled:
 
 ```bash
@@ -584,8 +599,9 @@ gcloud run deploy reliefroute --source . --region asia-south1 --allow-unauthenti
 - **Road routing uses a public server.** Live routes come from the public FOSSGIS Valhalla instance on OpenStreetMap data. It is free, has no service guarantee, and asks for fair use; a real deployment should run its own Valhalla (`ROUTER_URL`). Drive times assume normal roads, so the learned ETA correction is what adapts them to flood conditions. When the router is unreachable, the agent plans on straight-line estimates and says so. The Google Maps Routes API is not used for live routes: it needs a Google Cloud project with billing, and ours is closed.
 - **Hazards are circles.** A reported flood or a driver's blocked road is an area of fixed radius (0.8 km for reports, 0.5 km from drivers), not the exact flooded segment. A hazard that covers a stop itself cannot be avoided and is not sent to the router; the driver is warned instead.
 - **A "second source" is a different address.** Two people on the same network (a camp's Wi-Fi, a carrier's shared address) count as one, so a coordinator has to confirm; someone switching networks counts as two. The address is read from the right of `X-Forwarded-For`, counting `TRUST_PROXY_HOPS` proxies (default 1); set it to the number of proxies in front of the app.
+- **Saved reports need the page open.** A report kept on a phone without signal is sent when the report page is open again, not in the background. Private browsing windows may refuse to store it; the page then says it was not sent. An offline page needs one earlier visit with signal.
 - **A late report needs a person.** A request on hold waits for a coordinator, however urgent it is. If a second truck was already out when the report arrived, that truck keeps going until a coordinator recalls it. Requests with no known place also wait for a coordinator: the reporter is not asked for the place.
-- **The autopilot needs a tick.** Serverless functions do not run in the background, so the autopilot plans only when something calls it: the coordinator console every 15 seconds while it is open, or a scheduler with `AGENT_TICK_SECRET`. With neither, nothing is planned by itself. Rerouting does not depend on it: it runs as part of the driver's or reporter's request.
+- **The autopilot needs a tick.** Serverless functions do not run in the background, so the autopilot plans only when something calls it: the coordinator console every 15 seconds while it is open, or a scheduler with `AGENT_TICK_SECRET` (the included GitHub workflow runs every 5 minutes at best, can start late, and GitHub pauses it after 60 days without a commit). With neither, nothing is planned by itself. Rerouting does not depend on it: it runs as part of the driver's or reporter's request.
 - **The drill's reports are prepared.** They are written as Gemini would return them, so a drill costs no AI quota. Everything after that is the real code; drivers are played 4 minutes behind their ETA.
 - **Truck positions come from drivers' taps.** There is no live GPS tracking: rerouting starts from the position sent with the driver's last update, or the last stop, or the depot. At most 5 trucks are rerouted at once; the rest are warned and rerouted about a minute later.
 - **Gemini quota is limited.** The deployment uses the Gemini free tier, which allows few requests per day. When a model is exhausted, the circuit breaker moves to the next one. If every model is exhausted, the agent continues on rule-based intake and planning, which only understands English keywords and known area names.

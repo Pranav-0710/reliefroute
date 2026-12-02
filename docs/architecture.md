@@ -438,6 +438,8 @@ When a rate limit is hit, the response is HTTP 429 with `Retry-After`. MCP gets 
 | `test_a_hazard_between_two_distant_shape_points_…`, `test_an_old_gps_fix_…` | Crossing is tested on the road line, not its points; rerouting starts from the newest known place |
 | `test_a_phone_far_from_the_place_it_names_…`, `test_intake_keeps_hazards_without_coordinates` | GPS counts only near the named place, and places a hazard that names none |
 | `test_polls_share_firestore_reads_…`, `test_ten_driver_phones_…`, `test_mangled_links_…` | Polls reuse reads and decisions do not; ten phones behind one address can poll; a non-ASCII link is a 404 |
+| `test_a_report_sent_again_…`, `test_a_report_that_waited_for_signal_…` | A repeated `rid` returns the first result without a second request or AI call, also when both copies are read at once, and never leaves the server; `age_min` is clamped |
+| `test_the_service_worker_…`, `test_decisions_carry_their_time_…` | `/sw.js` is served for the root and names no API path; expired, withdrawn, placed and closed all carry a time |
 | `test_the_drill_runs_the_real_loop_…` | Real operation and memory unchanged, a truck rerouted, every unit accounted for, no links in the frames, a rate limit |
 
 ## 12. Live operations
@@ -543,7 +545,7 @@ When a wave is due, it claims a 90-second lease with a conditional write (the sa
 - in `propose` mode stores a proposal that expires after 10 minutes. Approving runs `commit_wave` with the stored plan; the proposal is marked approved inside the same atomic write, so a double click or two coordinators cannot send two waves. Rejecting stores the reason, restarts the cool-down, and adds the reason to the lessons the Gemini planner reads.
 - in `auto` mode commits the wave as `agent (autopilot)`. Auto mode can only be switched on after one approved proposal.
 
-Ticks come from the coordinator console every 15 seconds while it is open, or from any scheduler that calls `POST /api/agent/tick` with `X-Agent-Secret`. Serverless instances do not run background work, so nothing is planned while neither is calling.
+Ticks come from the coordinator console every 15 seconds while it is open, from the GitHub workflow `tick.yml` every 5 minutes once it is configured, or from any scheduler that calls `POST /api/agent/tick` with `X-Agent-Secret`. Serverless instances do not run background work, so nothing is planned while neither is calling.
 
 **Intake safety.** Gemini receives the intake instructions as a system instruction and the report wrapped in `<report>` tags (any closing tag inside the report is removed), and is told the report is data to extract from. One report adds at most 6 needs and 3 hazards. A hazard from a report starts unconfirmed (`verified: false`): it is shown on maps and to drivers, but routes avoid it only after a second source confirms it: a report within 1 km from a different client (compared by a salted hash of the address, kept in `reporters`), a driver's report or a coordinator. Hazards in the same report cannot confirm each other. A need whose place could not be read is placed at the city centre with `located_by: guess`; it is not drawn on the map, never merged with another, and in no wave until a coordinator sets its place (`ops.place_incident`, `located_by: coordinator`). Uploads must be image or audio files of at most 4 MB; every Gemini call has a 25-second timeout.
 
@@ -553,6 +555,10 @@ Ticks come from the coordinator console every 15 seconds while it is open, or fr
 - **Score:** the urgency-weighted share of the loaded relief that was delivered, averaged per strategy in `memory.field`. Stops `blocked` or `unreachable` because of a road cut after dispatch are left out; a route with nothing else is not scored. This score chooses later waves' strategy (see step 3 of a wave).
 - **ETA correction:** each delivered stop with a plausible arrival time moves `eta_factor` 20% of the way towards actual / router estimate, clamped to 0.5–3. A stop counts when it was recorded at least 30% of the estimate after dispatch, so taps seconds after dispatch do not count. Every later ETA uses the new factor.
 - **Lessons:** failed and blocked stops become lessons ("road to Velachery was blocked …"), which the Gemini planner reads with the others.
+
+**Without signal.** `static/sw.js` is served from `/sw.js` so that it controls the whole site, but it only answers for `/report`, `/driver/…` and the fonts: the network's page if it comes within 5 seconds, else the kept one. Every driver link shares one kept shell, `/driver/app`, so no secret link is stored in the cache, and no `/api` answer ever is. The report page keeps each report in IndexedDB before sending it, retries on no signal, timeouts, 429 and 5xx, and removes it on success or a definite refusal. The phone's `rid` makes the retry safe: `ops.repeated_report` answers a known id before Gemini reads anything, and `add_report` checks again inside its atomic write for two copies being read at once. `age_min` (at most 12 hours) sets `reported_at` back to when the report was written.
+
+**Timeline.** The console builds each request's timeline from the operation document itself: `reports`, `proposals` (`needs`, `decided_at`), `waves`, `routes` with their stops, `reroutes` and `late_reports`, and `placed_at`, `closed_at` and `delivered_at` on the incident. It needs no extra storage, and shows only what the viewer may see. Trimmed routes and proposals drop out of it, and repeat reports only show while they are among the last 50.
 
 **Duplicate merging.** A new need is merged into an existing incident when all of these hold:
 - same item

@@ -1,0 +1,24 @@
+# Keeps the autopilot working while no coordinator console is open.
+# Off until the repository has the variable AUTOPILOT_URL (for example https://reliefroute.vercel.app)
+# and the secret AGENT_TICK_SECRET (the same value as on the server). See README, "Deployment".
+name: Autopilot tick
+on:
+  schedule:
+    - cron: "*/5 * * * *" # GitHub's shortest interval; runs can start some minutes late
+  workflow_dispatch:
+permissions: {}
+concurrency: autopilot-tick
+jobs:
+  tick:
+    if: vars.AUTOPILOT_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          URL: ${{ vars.AUTOPILOT_URL }}
+          SECRET: ${{ secrets.AGENT_TICK_SECRET }}
+        run: |
+          if [ -z "$SECRET" ]; then echo "::error::Add the repository secret AGENT_TICK_SECRET"; exit 1; fi
+          code=$(curl -sS --max-time 180 -o body.json -w '%{http_code}' -X POST -H "X-Agent-Secret: $SECRET" "${URL%/}/api/agent/tick")
+          if [ "$code" != 200 ]; then echo "::error::The server answered $code (401: the two secrets differ)"; exit 1; fi
+          jq -r '"acted: \(.acted) | \(.why)"' body.json

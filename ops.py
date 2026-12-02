@@ -225,7 +225,7 @@ def withdraw_proposals(st, why):
     """A pending proposal that events have overtaken must not block the agent's next one, or be approved."""
     gone = [p for p in st["proposals"] if p["status"] == "pending"]
     for p in gone:
-        p.update(status="withdrawn", reason=why, plans=light_plans(p["plans"]))
+        p.update(status="withdrawn", reason=why, decided_at=_now(), plans=light_plans(p["plans"]))
     return bool(gone)
 
 
@@ -254,7 +254,18 @@ def merged_view(inc):
     return {k: inc[k] for k in ("id", "zone", "item", "requested", "reports")}
 
 
-def add_report(report, source="console", coords=None, actor=None, client=None):
+def repeated_report(rid, st=None):
+    """What add_report answered the first time, for a phone that sends the same report (same rid) again."""
+    st = st or load()
+    rep = next((r for r in st["reports"] if r.get("rid") == rid), None)
+    if not rep:
+        return None
+    incs = [i for i in (_find(st["incidents"], "id", k) for k in rep["incidents"]) if i]
+    return {"incidents": [i for i in incs if i["id"] in rep["made"]], "merged": [i for i in incs if i["id"] not in rep["made"]],
+            "track": rep["token"], "confirmed": [], "hazards": [], "ops": st}
+
+
+def add_report(report, source="console", coords=None, actor=None, client=None, rid="", age_min=0):
     """Turn an intake result into incidents (or merge it into existing ones) and give the reporter a
     tracking token. A phone's GPS position is more precise than a place name and replaces its coordinates,
     unless it is more than GPS_FAR_KM away: then the report is about somewhere else and the named place counts.
@@ -265,8 +276,12 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
     a phone repeating one. Returns the ids of hazards this report confirmed."""
     gps = coords if coords and _in_chennai(*coords) else None
     now, track = _now(), _token()
+    written = now - 60 * max(0, min(DUP_WINDOW_S // 60, age_min))  # the need is as old as the report, not as its signal
 
     def add(st):
+        again = repeated_report(rid, st) if rid else None
+        if again:  # both copies were being read at the same time
+            return again
         made, merged = [], []
         for n in report["needs"]:
             located = n.get("located", "report")
@@ -293,7 +308,7 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
                    "summary": str(report.get("summary", ""))[:200], "evidence": str(n.get("evidence", ""))[:200],
                    "note": "location unknown: check before dispatching" if located == "guess" else
                            f"reported from a phone {away:.0f} km away" if away > GPS_FAR_KM else "",
-                   "located_by": located, "reported_at": now, "delivered_at": None}
+                   "located_by": located, "reported_at": written, "delivered_at": None}
             st["next_id"] += 1
             st["incidents"].append(inc)
             made.append(inc)
@@ -322,6 +337,7 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
         st["reports"] = (st["reports"] + [{"token": track, "at": now, "source": source,
                                            "summary": str(report.get("summary", ""))[:200],
                                            "incidents": [i["id"] for i in made + merged],
+                                           "made": [i["id"] for i in made], "rid": rid,
                                            "hazards": len(hazards) + len(confirmed)}])[-500:]
         parts = [f"{len(made)} new"] + ([f"{len(merged)} merged into {', '.join(i['id'] for i in merged)}"] if merged else [])
         parts += [f"{len(hazards)} unconfirmed hazard(s)"] if hazards else []
@@ -649,7 +665,8 @@ def settle_late_report(incident_id, delivered, actor="console"):
         inc["hold"] = None
         route = _find(st["routes"], "id", hold["route"])
         stop = next(s for s in route["stops"] if s["n"] == hold["n"])
-        next(x for x in route["late_reports"] if x["n"] == hold["n"])["settled"] = "delivered" if delivered else "not delivered"
+        next(x for x in route["late_reports"] if x["n"] == hold["n"]).update(
+            settled="delivered" if delivered else "not delivered", settled_at=_now())
         if not delivered:
             inc["note"] = f"{hold['truck']}'s late report not accepted; waiting for a truck"
             _dirty(st, f"{incident_id} is ready to send again")
@@ -682,7 +699,7 @@ def place_incident(incident_id, lat, lng, zone="", actor="console"):
         if not inc or inc["located_by"] != "guess" or inc["closed"]:
             raise OpsError(f"{incident_id} is not waiting for a place.")
         area = zone or min(ZONES, key=lambda z: _km((lat, lng), (z[1], z[2])))[0]
-        inc.update(lat=lat, lng=lng, zone=area, located_by="coordinator", note="")
+        inc.update(lat=lat, lng=lng, zone=area, located_by="coordinator", note="", placed_at=_now())
         _dirty(st, f"{incident_id} now has a place: {area}")
         _log(st, actor, f"Set the place of {incident_id}: {area}")
         return inc
@@ -1095,7 +1112,7 @@ def close_incident(incident_id, reason="", actor="console"):
             raise OpsError(f"{incident_id} is not open.")
         if inc["assigned"]:
             raise OpsError(f"{incident_id} is on a truck; record or recall that route first.")
-        inc.update(closed=True, qty=0, hold=None, note=f"closed: {reason or 'by coordinator'}")
+        inc.update(closed=True, closed_at=_now(), qty=0, hold=None, note=f"closed: {reason or 'by coordinator'}")
         _set_status(inc)
         _log(st, actor, f"Closed {incident_id}: {reason or 'no reason given'}")
         return inc
