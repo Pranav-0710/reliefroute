@@ -6,8 +6,8 @@
     auto     the agent sends the wave itself (only after a coordinator approved at least one proposal)
 
 When does it plan? An urgent request it has not planned for yet arrives, a request has waited longer
-than max_wait_min, or something changed in the field (a truck came back, a stop failed, a road was cut;
-ops sets autopilot.dirty). Never while a proposal is waiting, never twice within COOLDOWN_S, and never
+than max_wait_min, a proposal expired unanswered, or something changed (a truck came back, a stop failed,
+a road was cut, supplies or a truck arrived, a request got worse; ops sets autopilot.dirty). Never while a proposal is waiting, never twice within COOLDOWN_S, and never
 for a request that is not ready to send (ops.ready_to_send).
 
 Ticks come from the coordinator console while it is open, and optionally from an external scheduler
@@ -36,6 +36,10 @@ def _pending(st, now):
     return next((p for p in st["proposals"] if p["status"] == "pending" and p["expires_at"] > now), None)
 
 
+def _lapsed(st, now):
+    return [p for p in st["proposals"] if p["status"] == "pending" and p["expires_at"] <= now]
+
+
 def should_plan(st, now):
     """(plan now?, why). Reads only."""
     ap = st["autopilot"]
@@ -52,8 +56,10 @@ def should_plan(st, now):
         return False, "no request is ready to send"
     if not any(t["status"] == "idle" for t in st["trucks"]):
         return False, "every truck is out"
-    if ap["dirty"]:
-        return True, ap["dirty"]
+    # taking: the change an earlier plan was made for, when that plan was dropped or its server died
+    changed = ap["dirty"] or ap["taking"] or next((f"{p['id']} expired unanswered" for p in _lapsed(st, now)), None)
+    if changed:
+        return True, changed
     seen = set(ap["considered"])
     urgent = [i for i in waiting if i["id"] not in seen and i["urgency"] >= ap["min_urgency"]]
     if urgent:
@@ -66,7 +72,7 @@ def should_plan(st, now):
 
 def _release(st, now, considered=None):
     ap = st["autopilot"]
-    ap.update(lease_until=0, lease_id=None, last_plan_at=now, dirty=None)
+    ap.update(lease_until=0, lease_id=None, last_plan_at=now, taking=None)  # not dirty: that is news since the claim
     if considered is not None:
         ap["considered"] = considered[-200:]
 
@@ -86,21 +92,19 @@ def _drop_lease(st, lease):
         st["autopilot"].update(lease_until=0, lease_id=None)
 
 
-def _light(plans):
-    """A decided proposal keeps what it was, not its road geometry (keeps the document small)."""
-    return [{**p, "shape": []} for p in plans]
+_light = ops.light_plans
 
 
 def _expire(st, now):
-    for p in st["proposals"]:
-        if p["status"] == "pending" and p["expires_at"] <= now:
-            p.update(status="expired", plans=_light(p["plans"]))
+    for p in _lapsed(st, now):
+        p.update(status="expired", plans=_light(p["plans"]))
+        st["autopilot"]["dirty"] = st["autopilot"]["dirty"] or f"{p['id']} expired unanswered"
 
 
 def tick(now=None):
     """One autopilot step. Returns {"acted": bool, "why", "heals", and "proposal" or "wave"}."""
     now = now or ops._now()
-    ok, why = should_plan(ops.load(), now)
+    ok, why = should_plan(ops.load(ops.POLL_AGE_S), now)  # checked again on fresh data before anything is planned
     if not ok:  # the common case: no write at all
         return {"acted": False, "why": why, "heals": []}
 
@@ -111,8 +115,9 @@ def tick(now=None):
         ok, why = should_plan(st, now)
         if not ok:
             raise ops.OpsError(why)
-        st["autopilot"].update(lease_until=now + LEASE_S, lease_id=lease)
-        return why, st["autopilot"]["mode"]
+        ap = st["autopilot"]
+        ap.update(lease_until=now + LEASE_S, lease_id=lease, taking=ap["dirty"] or ap["taking"], dirty=None)
+        return why, ap["mode"]
     try:
         why, mode = ops._update(claim)
     except ops.OpsError as e:
@@ -170,6 +175,10 @@ def tick(now=None):
         return {"acted": False, "why": str(e), "heals": heals}
 
 
+class _Overtaken(Exception):
+    """Every truck or request of a proposal has moved on since it was planned."""
+
+
 def approve(proposal_id, actor):
     """Send out the trucks of a pending proposal (re-validated: anything that changed meanwhile heals)."""
     st, now = ops.load(), ops._now()
@@ -187,10 +196,20 @@ def approve(proposal_id, actor):
         live = ops._find(st["proposals"], "id", proposal_id)
         if not live or live["status"] != "pending":  # approved twice at once: only one wave goes out
             raise ops.OpsError(f"{proposal_id} was already decided.")
+        if not wave["routes"]:  # an empty wave is no approval: it must not unlock auto mode either
+            raise _Overtaken()
         live.update(status="approved", by=actor, decided_at=now, wave=wave["n"], plans=_light(live["plans"]))
         st["autopilot"]["approved"] += 1
         wave["trigger"] = f"{proposal_id} approved"
-    return {**ops.commit_wave(planned, actor, heals, hook=decide), "proposal": proposal_id}
+    try:
+        return {**ops.commit_wave(planned, actor, heals, hook=decide), "proposal": proposal_id}
+    except _Overtaken:
+        def drop(st):
+            ops.withdraw_proposals(st, "nothing in it could be sent any more")
+            ops._dirty(st, f"{proposal_id} was out of date")
+        ops._update(drop)
+        raise ops.OpsError(f"Nothing in {proposal_id} can be sent any more: its trucks or requests have moved on. "
+                           f"The agent will plan again.")
 
 
 def reject(proposal_id, reason, actor):
@@ -221,11 +240,9 @@ def configure(mode=None, min_urgency=None, max_wait_min=None, actor="console"):
                 raise ops.OpsError("Approve at least one agent proposal before letting it dispatch on its own.")
             if mode != ap["mode"]:
                 ops._log(st, actor, f"Autopilot {ap['mode']} -> {mode}")
+                if ops.withdraw_proposals(st, f"autopilot switched to {mode}") and mode != "off":
+                    ops._dirty(st, f"autopilot switched to {mode}")
             ap["mode"] = mode
-            if mode == "off":
-                for p in st["proposals"]:
-                    if p["status"] == "pending":
-                        p.update(status="withdrawn", plans=_light(p["plans"]))
         if min_urgency is not None:
             ap["min_urgency"] = max(1, min(5, int(min_urgency)))
         if max_wait_min is not None:

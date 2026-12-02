@@ -172,6 +172,14 @@
   #mapwrap.picking #map { cursor:crosshair; }
   #stage.busy #mapwrap::before { content:""; position:absolute; left:0; top:0; height:2px; width:30%; background:var(--signal); z-index:3; animation:scan 1.1s ease-in-out infinite; }
   @keyframes scan { 0% { left:-30%; } 100% { left:100%; } }
+  #mapwrap.drilling { display:flex; flex-direction:column; }  /* the map makes room: the panel must not hide part of the city */
+  #mapwrap.drilling #map { position:static; flex:1; min-height:0; height:auto; }
+  #drill { order:2; background:var(--panel); border:1px solid var(--signal); padding:12px 14px; }
+  #drill .dh { display:flex; justify-content:space-between; gap:12px; font:600 12px var(--mono); color:var(--signal); letter-spacing:.06em; }
+  #drill .dh span:last-child { color:var(--muted); font-weight:500; letter-spacing:0; }
+  #drill h3 { margin:6px 0 2px; font:600 17px var(--sans); }
+  #drill p { margin:0; font-size:13.5px; max-width:78ch; }
+  #drill .row { margin-top:10px; }
   .legend { position:absolute; left:12px; top:12px; z-index:2; display:grid; gap:4px; padding:10px 12px; background:#0a0c0fe6; border:1px solid var(--line); font-size:12px; color:var(--muted); }
   .legend span { display:flex; align-items:center; gap:8px; }
   .legend svg { flex:none; }
@@ -275,6 +283,7 @@
     #left, #side { border:0; }
     #stage { height:auto; }
     #mapwrap { height:62vh; min-height:360px; }
+    #mapwrap.drilling { height:auto; } #mapwrap.drilling #map { flex:none; height:52vh; } #drill { order:0; } #mapwrap.drilling .legend { display:none; }
     #logpanel { max-height:none; } #logpanel #log { max-height:240px; }
     .bar { flex-wrap:wrap; height:auto; padding:8px 12px; gap:8px 16px; }
     .modes { height:44px; }
@@ -312,6 +321,7 @@
 <div class="viewonly" id="viewonly" role="status" hidden>
   <b>VIEW ONLY</b>
   <span class="grow">You are watching the live operation. Dispatching needs a coordinator sign-in. Anyone can send a report here or from <a href="/report" target="_blank" style="color:var(--text)">/report</a>, or run the whole loop in the Simulator.</span>
+  <button class="btn sm" type="button" data-drill>Watch a drill</button>
   <button class="btn sm" type="button" id="tryIt">Open the simulator</button>
   <button class="btn sm" type="button" id="vSignIn">Coordinator sign-in</button>
 </div>
@@ -388,6 +398,14 @@
 
   <section id="stage" aria-label="Map and agent log">
     <div id="mapwrap">
+      <section id="drill" aria-label="Drill" hidden>
+        <div class="dh"><span>DRILL · SANDBOX, NOT THE REAL OPERATION</span><span id="drillNo"></span></div>
+        <div aria-live="polite"><h3 id="drillTitle"></h3><p id="drillText"></p></div>
+        <div class="row"><button class="btn signal" id="drillNext" type="button">Next</button>
+          <button class="btn" id="drillBack" type="button">Back</button>
+          <button class="btn" id="drillPlay" type="button" aria-pressed="false">Play</button>
+          <button class="btn" id="drillExit" type="button">Exit drill</button></div>
+      </section>
       <div class="legend" aria-label="Map legend">
         <span data-show="ops"><svg width="12" height="12"><circle cx="6" cy="6" r="5" fill="#ff7a1a"/></svg>Waiting for relief</span>
         <span data-show="ops"><svg width="12" height="12"><circle cx="6" cy="6" r="4.5" fill="none" stroke="#6ea8fe" stroke-width="2"/></svg>On the road</span>
@@ -495,7 +513,7 @@
     <li><span><b>Learn.</b> Unserved relief returns to the queue, a hazard reported twice is confirmed, and every finished route teaches the agent: field scores that pick the next strategy, an ETA correction, and lessons, including the reasons a coordinator gives for rejecting a plan.</span></li>
   </ol>
   <p class="hint" style="padding:0 18px 14px">No coordinator account? Open the Simulator and run 5 episodes to watch the agent plan, hit a collapsed bridge, recover and learn. Other agents can use ReliefRoute's tools over MCP at <span class="num">/mcp</span>.</p>
-  <div class="dfoot"><button class="btn" id="howClose">Close</button></div>
+  <div class="dfoot"><button class="btn" type="button" data-drill>Watch a drill</button><button class="btn" id="howClose">Close</button></div>
 </dialog>
 <dialog id="sitrepDlg" aria-labelledby="sitrepTitle">
   <div class="dhead"><h2 id="sitrepTitle">Situation report</h2><span class="hint" id="sitrepBy"></span></div>
@@ -525,7 +543,7 @@ const KX = Math.cos(13.05 * Math.PI / 180);
 let B = { ...B0 }, W = 600, H = 560, PX_PER_KM = 1, redraw = () => { $("map").innerHTML = baseMap(); };
 const px = (lat, lng) => [(lng - B.lngMin) / (B.lngMax - B.lngMin) * W, (B.latMax - lat) / (B.latMax - B.latMin) * H];
 function fitMap() {
-  const r = $("mapwrap").getBoundingClientRect();
+  const r = $("map").getBoundingClientRect();
   if (r.width < 10 || r.height < 10) return;
   W = Math.round(r.width); H = Math.round(r.height);
   const kmW = (B0.lngMax - B0.lngMin) * 111.32 * KX, kmH = (B0.latMax - B0.latMin) * 110.57, want = W / H;
@@ -910,7 +928,9 @@ async function initAuth() {
 // ---- live operations ------------------------------------------------------------------------------
 const ITEMS = ["water", "food", "medicine", "blankets"];
 let ops = null, opsSummary = null, opsBusy = false, opsSeen = null, stopSeen = null, routeSeen = null, picking = false, picked = null, placing = null;
-const mins = ts => Math.max(0, Math.round((Date.now() / 1000 - ts) / 60));
+let drill = null;  // { frames, i, timer } while a drill is on screen
+const nowS = () => drill ? drill.frames[drill.i].at : Date.now() / 1000;  // a drill's clock jumps ahead
+const mins = ts => Math.max(0, Math.round((nowS() - ts) / 60));
 const hhmm = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 const etaOf = (r, s) => s.eta_at || r.created_at + s.eta_min * 60;  // reroutes move eta_at
 const AGENT = "agent (autopilot)";
@@ -950,7 +970,8 @@ function emptyState() {
     <li><span>Load a sample report above and add it to the queue, or send one from <a href="/report" target="_blank" style="color:var(--text)">/report</a> on a phone.</span></li>
     <li><span>Dispatch a wave. Trucks get road routes around reported floods.</span></li>
     <li><span>Open a truck's driver link under Fleet and mark a stop delivered or road blocked. The map, the agent log and Learning update.</span></li></ol>
-    <button class="btn" type="button" data-sample="0">Load a sample report</button></div>`;
+    <button class="btn" type="button" data-sample="0">Load a sample report</button>
+    <button class="btn" type="button" data-drill>Watch a drill</button></div>`;
 }
 
 function renderOps(st, s) {
@@ -1035,7 +1056,7 @@ function renderHazards(st) {
 // ---- autopilot: the agent proposes waves; a coordinator approves, or lets it dispatch -------------------
 const AP_TEXT = {
   off: "Off. Waves go out when a coordinator dispatches.",
-  propose: "The agent plans a wave by itself when an urgent request arrives, a request waits {wait} min, or a truck comes back or a stop fails. A coordinator approves each one.",
+  propose: "The agent plans a wave by itself when an urgent request arrives or gets worse, a request waits {wait} min, or a truck, supplies or a failed stop come back. A coordinator approves each one.",
   auto: "The agent dispatches on its own under the same rules. Every wave is in the log, marked as the agent's.",
 };
 let apNote = "";
@@ -1043,7 +1064,7 @@ function renderAutopilot(st) {
   const ap = st.autopilot || { mode: "off", approved: 0, max_wait_min: 30 };
   document.querySelectorAll("[data-ap]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.ap === ap.mode)));
   $("apWhy").textContent = AP_TEXT[ap.mode].replace("{wait}", ap.max_wait_min) + (apNote && ap.mode !== "off" ? ` Now: ${apNote}.` : "");
-  const now = Date.now() / 1000, p = (st.proposals || []).find(x => x.status === "pending" && x.expires_at > now);
+  const now = nowS(), p = (st.proposals || []).find(x => x.status === "pending" && x.expires_at > now);
   $("proposal").hidden = !p;
   $("wave").classList.toggle("signal", !p);  // one orange action at a time: Approve while a proposal waits
   if (!p) { $("proposal").innerHTML = ""; return; }
@@ -1059,7 +1080,7 @@ function renderAutopilot(st) {
 
 let ticking = false;
 async function tickAgent() {
-  if (ticking || !me.coordinator || !ops || !ops.autopilot || ops.autopilot.mode === "off" || opsBusy) return;
+  if (drill || ticking || !me.coordinator || !ops || !ops.autopilot || ops.autopilot.mode === "off" || opsBusy) return;
   ticking = true;
   try {
     const r = await api("/api/agent/tick", { method: "POST" });
@@ -1112,7 +1133,9 @@ function renderField(mem) {
 }
 
 function refreshMemory() {
+  if (drill) return Promise.resolve();
   return api("/api/memory").then(m => {
+    if (drill) return;
     renderMemory(localMem && localMem.episodes && localMem.episodes.length > m.episodes.length ? localMem : m);
     renderField(m);
   }).catch(() => {});
@@ -1124,7 +1147,7 @@ function drawOpsMap() {
   const at = o => px(o.lat, o.lng);
   let s = baseMap();
   for (const h of ops.hazards.filter(h => h.active)) s += hazardShape(h);
-  const tags = [], now = Date.now() / 1000;
+  const tags = [], now = nowS();
   for (const p of (ops.proposals || []).filter(p => p.status === "pending" && p.expires_at > now))
     for (const pl of p.plans) if (pl.shape.length > 1)  // what the agent wants to send, before anyone approves
       s += `<polyline points="${pts(pl.shape)}" fill="none" stroke="${C.signal}" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round"><title>${esc(p.id)} proposal: ${esc(pl.truck_id)}, ${pl.km} km</title></polyline>`;
@@ -1203,7 +1226,7 @@ function noteChanges(st) {
     if (!was) ev(`PROPOSAL ${p.id}`, "heal", `The agent planned ${p.routes} route(s), ${p.units} units, on its own. Why now: ${esc(p.trigger)}<div class="sub">${esc(p.strategy_why)}</div>`);
     else if (was === "pending" && p.status !== "pending")
       ev(p.id, p.status === "approved" ? "good" : "bad", p.status === "approved" ? `Approved by ${esc(p.by)}: wave ${p.wave} sent.`
-        : p.status === "rejected" ? `Rejected by ${esc(p.by)}${p.reason ? `: ${esc(p.reason)} · saved as a lesson for the planner` : ""}.` : `${p.status === "expired" ? "Expired" : "Withdrawn"} unanswered.`);
+        : p.status === "rejected" ? `Rejected by ${esc(p.by)}${p.reason ? `: ${esc(p.reason)} · saved as a lesson for the planner` : ""}.` : p.status === "expired" ? "Expired unanswered. The agent plans again if requests are still waiting." : `Withdrawn${p.reason ? `: ${esc(p.reason)}` : ""}.`);
   }
   if (wavesSeen !== null) for (const w of st.waves.slice(wavesSeen)) if (w.by === AGENT)
     ev(`WAVE ${w.n}`, "good", `Dispatched by the autopilot (${esc(w.trigger || "")}): ${w.routes} route(s), ${w.units} units · <span class="sub">${esc(w.strategy_why || w.strategy)}</span>`);
@@ -1229,8 +1252,12 @@ function renderSync() {
   $("clock").textContent = `${new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })} IST`;
 }
 async function refreshOps() {
+  if (drill) return;
   try {
     const r = await api("/api/ops");
+    if (drill) return;
+    // another server may answer with what it read seconds ago: never go back behind what this console already shows
+    if (ops && r.ops.version < ops.version && Date.now() - opsLastOk < 10000) return;
     opsLastOk = Date.now(); opsFails = 0;
     noteChanges(r.ops);
     renderOps(r.ops, r.summary);
@@ -1468,6 +1495,69 @@ document.addEventListener("click", async e => {
 setInterval(() => { if (document.body.dataset.mode === "ops" && !opsBusy && !document.hidden) refreshOps(); }, 5000);
 setInterval(() => { if (document.body.dataset.mode === "ops" && !document.hidden) refreshMemory(); }, 20000);
 
+// ---- drill: the whole loop on a sandbox, played on this map ------------------------------------------
+const forgetSeen = () => { opsSeen = stopSeen = routeSeen = revSeen = propSeen = hazSeen = wavesSeen = null; warnSeen = new Map(); lateSeen = new Map(); };
+function showDrill(i, log) {
+  const f = drill.frames[drill.i = i], last = i === drill.frames.length - 1;
+  if (!log) forgetSeen();  // stepping back must not repeat events
+  noteChanges(f.ops); renderOps(f.ops, f.summary); renderField(f.memory);
+  if (log) ev("DRILL", "", `<b>${esc(f.title)}.</b> ${esc(f.text)}`);
+  $("drillNo").textContent = `${i + 1} of ${drill.frames.length}`;
+  $("drillTitle").textContent = f.title; $("drillText").textContent = f.text;
+  $("drillBack").disabled = i === 0;
+  $("drillNext").textContent = last ? "Start again" : "Next";
+  if (last) playDrill(false);
+}
+function playDrill(on) {
+  clearInterval(drill.timer);
+  drill.timer = on ? setInterval(() => drill.i < drill.frames.length - 1 && showDrill(drill.i + 1, true), 6000) : 0;
+  $("drillPlay").textContent = on ? "Pause" : "Play"; $("drillPlay").setAttribute("aria-pressed", String(on));
+}
+async function startDrill(b) {
+  if (drill) return;
+  const was = b.textContent;
+  b.disabled = true; b.textContent = "Preparing the drill…"; pipeBusy();
+  try {
+    const r = await api("/api/drill", { method: "POST" });
+    if ($("howDlg").open) $("howDlg").close();
+    me.coordinator = false;  // a drill is watched, not steered
+    setMode("ops");
+    drill = { frames: r.frames, i: 0, timer: 0 };
+    forgetSeen(); $("drill").hidden = false; $("mapwrap").classList.add("drilling"); document.body.classList.add("drilling");
+    showDrill(0, true); $("drillNext").focus();
+  } catch (e) { toast(e.message, { tone: "bad" }); }
+  finally { pipeDone(); b.disabled = false; b.textContent = was; }
+}
+async function exitDrill() {
+  if (!drill) return;
+  playDrill(false);
+  drill = null; ops = null;
+  $("drill").hidden = true; $("mapwrap").classList.remove("drilling"); document.body.classList.remove("drilling");
+  forgetSeen();
+  ev("DRILL", "", "Drill closed. The map shows the real operation again.");
+  me.coordinator = !me.signIn;
+  if (fbAuth && fbAuth.currentUser) { try { me.coordinator = (await api("/api/me")).coordinator; } catch {} }
+  renderWho(); refreshOps(); refreshMemory();
+}
+$("drillNext").onclick = () => drill.i === drill.frames.length - 1 ? showDrill(0, false) : showDrill(drill.i + 1, true);
+$("drillBack").onclick = () => { playDrill(false); showDrill(drill.i - 1, false); };
+$("drillPlay").onclick = () => {
+  const on = !drill.timer;
+  if (on && drill.i === drill.frames.length - 1) showDrill(0, false);
+  playDrill(on);
+};
+$("drillExit").onclick = exitDrill;
+// while a drill is on screen nothing may act on the real operation by mistake
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-drill]");
+  if (b) { e.stopImmediatePropagation(); startDrill(b); return; }
+  if (!drill || e.target.closest("#drill, .sidetabs, #logpanel, #howBtn, dialog, .toast, summary")) return;
+  if (e.target.closest(".mode")) { exitDrill(); return; }
+  if (!e.target.closest("button, a, input, label")) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  toast("This is a drill. Exit it to use the real operation.");
+}, true);
+
 // ---- startup ------------------------------------------------------------------------------------
 api("/healthz").then(h => {
   aiModel = h.models[0];
@@ -1478,7 +1568,7 @@ initAuth();
 refreshMemory();
 renderSync();
 try { if (localStorage.getItem("reliefroute-log-open")) { $("logpanel").classList.add("open"); $("logToggle").textContent = "Collapse"; $("logToggle").setAttribute("aria-expanded", "true"); } } catch {}
-new ResizeObserver(() => fitMap()).observe($("mapwrap"));
+new ResizeObserver(() => fitMap()).observe($("map"));
 let startMode = "ops";
 try { startMode = localStorage.getItem("reliefroute-mode") || "ops"; } catch {}
 fitMap();

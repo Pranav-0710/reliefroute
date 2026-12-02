@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.vercel
+.env*
+__pycache__
+.pytest_cache
+.ruff_cache
+memory.json
+ops.json
+docs
+rl
+test_app.py

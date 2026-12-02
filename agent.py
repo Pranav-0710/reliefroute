@@ -73,9 +73,9 @@ def _fill(mem):
     return mem
 
 
-def load_memory():
+def load_memory(max_age=0):
     """Memory document: Firestore when configured (shared by all instances), else a local file."""
-    return _fill(store.read("memory", _memory_path(), dict))
+    return _fill(store.read("memory", _memory_path(), dict, max_age))
 
 
 def update_memory(mutate):
@@ -210,7 +210,7 @@ Return ONLY JSON:
             "evidence": "<what in the input told you this>"}],
  "hazards": [{"label": "<e.g. road flooded>", "lat": <float>, "lng": <float>}]}
 Use approximate real coordinates for the named Chennai locality; when no place is named, use zone "Unknown"
-and omit lat/lng. Urgency 5 = life-threatening."""
+and omit lat/lng (also for a hazard, such as "the road here is flooded"). Urgency 5 = life-threatening."""
 MAX_NEEDS = 6  # per report: one message cannot flood the queue
 MAX_HAZARDS = 3
 
@@ -243,6 +243,14 @@ def _clean_need(n):
         urg = 3
     return {"zone": str(n.get("zone") or "Unknown")[:60], "lat": lat, "lng": lng, "item": item, "qty": qty,
             "urgency": urg, "evidence": str(n.get("evidence", ""))[:200], "located": located}
+
+
+def _clean_hazard(h):
+    """lat and lng are None when the report names no place: the reporter's GPS then says where it is."""
+    label, lat, lng = str(h.get("label") or "Reported hazard")[:80], h.get("lat"), h.get("lng")
+    if not (isinstance(lat, (int, float)) and isinstance(lng, (int, float))):
+        lat, lng = _zone_coords(label) or (None, None)
+    return {"label": label, "lat": lat, "lng": lng}
 
 
 ITEM_WORDS = {  # whole words only, so "underwater" is not a water request
@@ -288,13 +296,11 @@ def intake(text="", image=None, audio=None, heals=None):
             out = _offline_intake(text)
     out = out if isinstance(out, dict) else {}
     raw_needs = [n for n in out.get("needs") or [] if isinstance(n, dict)]
-    raw_hazards = [h for h in out.get("hazards") or [] if isinstance(h, dict)
-                   and isinstance(h.get("lat"), (int, float)) and isinstance(h.get("lng"), (int, float))]
+    raw_hazards = [h for h in out.get("hazards") or [] if isinstance(h, dict)]
     if len(raw_needs) > MAX_NEEDS or len(raw_hazards) > MAX_HAZARDS:
         heals.append(f"Report listed {len(raw_needs)} needs and {len(raw_hazards)} hazards -> kept the first "
                      f"{MAX_NEEDS} and {MAX_HAZARDS}")
-    hazards = [{"label": str(h.get("label") or "Reported hazard")[:80], "lat": h["lat"], "lng": h["lng"]}
-               for h in raw_hazards[:MAX_HAZARDS]]
+    hazards = [_clean_hazard(h) for h in raw_hazards[:MAX_HAZARDS]]
     return {"summary": str(out.get("summary", ""))[:200], "language": str(out.get("language", ""))[:30],
             "needs": [_clean_need(n) for n in raw_needs[:MAX_NEEDS]], "hazards": hazards}
 
@@ -489,6 +495,7 @@ def run_episode(seed=None, extra_needs=None, extra_hazards=None, chaos=True, str
                 use_maps=False, explore=True, trusted=False):
     """trusted: a coordinator's training run, whose score may also inform the live strategy choice."""
     env = ReliefEnv()
+    extra_hazards = [h for h in extra_hazards or [] if h["lat"] is not None]  # the Simulator has no GPS to place them
     obs = env.reset(seed=seed, extra_needs=extra_needs, extra_hazards=extra_hazards, chaos=chaos)
     mem = load_memory()
     strategy = strategy or select_strategy(mem, explore)

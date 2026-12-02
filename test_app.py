@@ -1325,8 +1325,9 @@ def test_approving_an_older_proposal_does_not_send_a_truck_to_a_request_now_on_h
     ops._update(lambda st: st["autopilot"].update(last_plan_at=0))
     p = autopilot.tick()["proposal"]
     ops._update(lambda st: ops._find(st["incidents"], "id", "I1").update(hold={"route": "R1", "n": 1, "truck": "x", "qty": 60, "at": 0}))
-    out = autopilot.approve(p["id"], "lead@example.org")
-    assert not out["routes"] and ops._find(ops.load()["incidents"], "id", "I1")["assigned"] == 0
+    with pytest.raises(ops.OpsError, match="can be sent any more"):
+        autopilot.approve(p["id"], "lead@example.org")
+    assert not any(r["status"] == "active" for r in ops.load()["routes"]) and ops._find(ops.load()["incidents"], "id", "I1")["assigned"] == 0
 
 
 def test_no_wave_goes_to_a_place_nobody_named_until_a_coordinator_sets_it():
@@ -1562,3 +1563,302 @@ def test_an_old_low_urgency_request_is_planned_with_its_aged_urgency(monkeypatch
     ops.plan_wave(ops.load(), [])
     assert seen["urgency"] == [4]  # reported at 1, waited 3 hours
     assert ops.load()["incidents"][0]["urgency"] == 1
+
+
+# ---- autopilot wake-ups, unfinished rerouting, GPS, shared reads and the drill ------------------------
+def _clock(monkeypatch, start=5_000_000):
+    import ops
+
+    clock = [start]
+    monkeypatch.setattr(ops, "_now", lambda: clock[0])
+    return clock
+
+
+def test_an_expired_proposal_is_planned_again_without_waiting_half_an_hour(monkeypatch):
+    import autopilot
+    import ops
+
+    clock = _clock(monkeypatch)
+    autopilot.configure("propose")
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60, 5)]})
+    assert autopilot.tick()["proposal"]["id"] == "P1"
+    clock[0] += autopilot.PROPOSAL_TTL_S + 1
+    t = autopilot.tick()
+    assert t["proposal"]["id"] == "P2" and "P1 expired" in t["why"]
+    assert ops._find(ops.load()["proposals"], "id", "P1")["status"] == "expired"
+
+
+def test_news_during_planning_and_a_dead_server_do_not_lose_the_wake_up(monkeypatch):
+    import autopilot
+    import ops
+
+    clock, real = _clock(monkeypatch), ops.plan_wave
+    autopilot.configure("propose")
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60, 5)]})
+
+    def news(*args):
+        ops._update(lambda st: ops._dirty(st, "D1-T1 is free again"))
+        return real(*args)
+    monkeypatch.setattr(ops, "plan_wave", news)
+    p = autopilot.tick()["proposal"]
+    monkeypatch.setattr(ops, "plan_wave", real)
+    assert ops.load()["autopilot"]["dirty"] == "D1-T1 is free again"  # arrived after the claim: still news
+    autopilot.reject(p["id"], "", "lead")
+    clock[0] += autopilot.COOLDOWN_S + 1
+
+    def dies(*args):
+        raise KeyboardInterrupt  # the server is killed while it plans
+    monkeypatch.setattr(ops, "plan_wave", dies)
+    with pytest.raises(KeyboardInterrupt):
+        autopilot.tick()
+    monkeypatch.setattr(ops, "plan_wave", real)
+    assert autopilot.tick()["why"] == "another server is planning"
+    clock[0] += autopilot.LEASE_S + 1
+    t = autopilot.tick()
+    assert t["acted"] and t["why"] == "D1-T1 is free again"
+
+
+def test_worse_reports_supplies_and_trucks_wake_the_autopilot(monkeypatch):
+    import ops
+
+    _clock(monkeypatch)
+    dirty = lambda: ops._update(lambda st: (st["autopilot"]["dirty"], st["autopilot"].update(dirty=None))[0])
+    ops.restock("D1", "food", 10)
+    assert dirty() is None  # nobody is waiting
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60, 2)]})
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 80, 3)]})
+    assert dirty() is None  # still below min_urgency
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 200, 5)]})
+    assert "got worse" in dirty()
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 200, 5)]})
+    assert dirty() is None  # the same news again is no news
+    ops.restock("D1", "food", 10)
+    assert "D1 got 10 food" in dirty()
+    ops.add_truck("D1", 250)
+    assert "was added" in dirty()
+    ops.set_truck("D1-T1", in_service=False)
+    assert dirty() is None
+    ops.set_truck("D1-T1", in_service=True)
+    assert "back in service" in dirty()
+
+
+def test_overtaken_proposals_are_withdrawn_and_an_empty_approval_unlocks_nothing(monkeypatch):
+    import autopilot
+    import ops
+
+    clock = _clock(monkeypatch)
+    autopilot.configure("propose")
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60, 5)]})
+    p = autopilot.tick()["proposal"]
+    ops.run_wave()  # a coordinator sends the same request by hand
+    st = ops.load()
+    assert st["proposals"][0]["status"] == "withdrawn" and st["proposals"][0]["plans"][0]["shape"] == []
+    with pytest.raises(ops.OpsError):
+        autopilot.approve(p["id"], "lead")
+    clock[0] += autopilot.COOLDOWN_S + 1
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Porur", "water", 40, 5)]})
+    p = autopilot.tick()["proposal"]  # not blocked by the old one
+    waves = len(ops.load()["waves"])
+    ops.close_incident("I2")
+    with pytest.raises(ops.OpsError, match="can be sent any more"):
+        autopilot.approve(p["id"], "lead")
+    st = ops.load()
+    assert len(st["waves"]) == waves and st["autopilot"]["approved"] == 0 and st["proposals"][-1]["status"] == "withdrawn"
+    with pytest.raises(ops.OpsError, match="Approve at least one"):
+        autopilot.configure("auto")
+
+
+def test_a_route_that_changes_while_it_is_rerouted_is_computed_again(monkeypatch):
+    import ops
+
+    _fake_router(monkeypatch)
+    adyar, _ = _two_routes()
+    lat, lng = _first_leg_midpoint(adyar)
+    real, raced = ops._replan, []
+
+    def race(*args):
+        if not raced:  # the driver's page saves something in between
+            raced.append(1)
+            ops._update(lambda st: ops._find(st["routes"], "id", adyar["id"]).update(rev=5))
+        return real(*args)
+    monkeypatch.setattr(ops, "_replan", race)
+    ops._update(lambda st: ops._add_hazard(st, "Flooded", lat, lng, 0.5, "driver"))
+    rr = ops.reroute_affected(["H1"])
+    assert rr["rerouted"][0]["changed"] and ops._find(ops.load()["routes"], "id", adyar["id"])["rev"] == 6
+    assert ops.load()["reroute_pending"] == {}
+
+
+def test_unfinished_rerouting_is_picked_up_by_a_drivers_poll_when_the_router_is_back(monkeypatch):
+    import main
+    import ops
+
+    main._hits.clear()
+    clock = _clock(monkeypatch)
+    calls, state = _fake_router(monkeypatch)
+    adyar, ennore = _two_routes()
+    lat, lng = _first_leg_midpoint(adyar)
+    ops._update(lambda st: ops._add_hazard(st, "Flooded", lat, lng, 0.5, "driver"))
+    state["down"] = True
+    ops.reroute_affected(["H1"])
+    assert "H1" in ops._find(ops.load()["routes"], "id", adyar["id"])["warning"] and ops.load()["reroute_pending"]
+    c, link = TestClient(main.app), f"/api/driver/{_tokens()[ennore['truck_id']]}"
+    before = len(calls)
+    c.get(link)
+    assert len(calls) == before  # not due yet: polls do not hammer a router that is down
+    state["down"] = False
+    clock[0] += ops.RESUME_AFTER_S
+    c.get(link)
+    r = ops._find(ops.load()["routes"], "id", adyar["id"])
+    assert r["rev"] == 2 and r["warning"] is None and ops.load()["reroute_pending"] == {}
+    assert "reroute_pending" not in c.get("/api/ops").json()["ops"]
+    main._hits.clear()
+
+
+def test_a_dead_router_is_asked_once_and_every_driver_is_warned(monkeypatch):
+    import ops
+
+    calls, state = _fake_router(monkeypatch)
+    routes = _two_routes()
+    mids = [_first_leg_midpoint(r) for r in routes]
+    ops._update(lambda st: [ops._add_hazard(st, "Flooded", *m, 0.5, "driver") for m in mids])
+    state["down"], before = True, len(calls)
+    ops.reroute_affected(["H1", "H2"])
+    assert len(calls) == before + 1  # one timeout, not one per truck
+    assert all(ops._find(ops.load()["routes"], "id", r["id"])["warning"] for r in routes)
+    ops.clear_hazard("H1")
+    warned = {r["id"]: r["warning"] for r in ops.load()["routes"]}
+    assert warned[routes[0]["id"]] is None and "H2" in warned[routes[1]["id"]]  # a reopened road takes its warning along
+
+
+def test_trucks_beyond_the_limit_are_warned_and_done_next(monkeypatch):
+    import ops
+
+    clock = _clock(monkeypatch)
+    _fake_router(monkeypatch)
+    monkeypatch.setattr(ops, "MAX_REROUTES", 1)
+    routes = _two_routes()
+    for r in routes:
+        ops._update(lambda st, m=_first_leg_midpoint(r): ops._add_hazard(st, "Flooded", *m, 0.5, "driver"))
+    first = ops.reroute_affected(["H1", "H2"])["rerouted"]
+    assert sorted(x["changed"] for x in first) == [False, True]
+    clock[0] += ops.RESUME_AFTER_S
+    ops.resume_reroutes(ops.load())
+    assert all(ops._find(ops.load()["routes"], "id", r["id"])["rev"] == 2 for r in routes)
+
+
+def test_a_hazard_between_two_distant_shape_points_still_counts_as_crossed():
+    import ops
+
+    route = {"source": "road", "shape": [[13.0, 80.2], [13.03, 80.2]]}
+    stop = [{"lat": 13.03, "lng": 80.2}]
+    assert ops._crosses(route, (13.0, 80.2), stop, {"lat": 13.015, "lng": 80.2, "radius_km": 0.5}) is True
+    assert ops._crosses(route, (13.0, 80.2), stop, {"lat": 13.015, "lng": 80.22, "radius_km": 0.5}) is False
+
+
+def test_an_old_gps_fix_does_not_outlive_a_later_stop_without_gps():
+    import ops
+
+    for t in ops.load()["trucks"]:
+        if t["id"] != "D1-T1":
+            ops.set_truck(t["id"], in_service=False)
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 30, 5), _need("Velachery", "water", 30, 4),
+                                                            _need("Saidapet", "food", 30, 3)]})
+    r = ops.run_wave()["routes"][0]
+    assert len(r["stops"]) == 3
+    tok = _tokens()["D1-T1"]
+    ops.driver_update(tok, r["stops"][0]["n"], "delivered", coords=(13.1, 80.2))
+    assert ops._find(ops.load()["routes"], "id", r["id"])["last_pos"] == [13.1, 80.2]
+    ops.driver_update(tok, r["stops"][1]["n"], "delivered")
+    st = ops.load()
+    route = ops._find(st["routes"], "id", r["id"])
+    assert ops._origin(st, route, []) == (r["stops"][1]["lat"], r["stops"][1]["lng"])
+
+
+def test_a_phone_far_from_the_place_it_names_is_reporting_for_that_place():
+    import ops
+
+    porur = (13.0382, 80.1565)
+    out = ops.add_report({"summary": "t", "needs": [_need("Ennore", "food", 50), _need("Porur", "water", 40)], "hazards": [
+        {"label": "the road here is flooded", "lat": None, "lng": None}]}, "phone", porur, client="a")
+    ennore, near = out["incidents"]
+    assert ennore["located_by"] == "zone" and round(ennore["lat"], 2) == 13.21 and "km away" in ennore["note"]
+    assert near["located_by"] == "gps" and (near["lat"], near["lng"]) == porur
+    h = ops.load()["hazards"][0]
+    assert (h["lat"], h["lng"]) == porur  # "here" is where the phone is
+    no_gps = ops.add_report({"summary": "t", "needs": [], "hazards": [{"label": "flooded", "lat": None, "lng": None}]})
+    assert no_gps["hazards"] == []
+
+
+def test_intake_keeps_hazards_without_coordinates(monkeypatch):
+    monkeypatch.setattr(agent, "llm_available", lambda: True)
+    monkeypatch.setattr(agent, "gemini_json", lambda parts, heals, system=None: {
+        "needs": [], "hazards": [{"label": "road here is flooded"}, {"label": "Adyar bridge closed"}]})
+    here, bridge = agent.intake("x")["hazards"]
+    assert here["lat"] is None and round(bridge["lat"], 2) == 13.0
+    agent.run_episode(seed=1, strategy="urgency_first", extra_hazards=[here, bridge])  # the Simulator skips the placeless one
+
+
+def test_polls_share_firestore_reads_but_decisions_never_do(monkeypatch):
+    import ops
+    import store
+
+    _fake_firestore(monkeypatch)
+    monkeypatch.setattr(store, "_seen", {})
+    reads, real = [], store.httpx.get
+    monkeypatch.setattr(store.httpx, "get", lambda *a, **k: (reads.append(1), real(*a, **k))[1])
+    ops.add_report({"summary": "t", "hazards": [], "needs": [_need("Adyar", "food", 60)]})
+    reads.clear()
+    for _ in range(20):
+        assert len(ops.load(ops.POLL_AGE_S)["incidents"]) == 1
+    assert reads == []  # this instance wrote it a moment ago
+    ops.load(ops.POLL_AGE_S)["incidents"].clear()
+    assert len(ops.load(ops.POLL_AGE_S)["incidents"]) == 1  # what a caller does to its copy stays with it
+    ops.load()
+    assert len(reads) == 1
+    store._seen["ops"] = (store._seen["ops"][0] - 10, store._seen["ops"][1])
+    ops.load(ops.POLL_AGE_S)
+    assert len(reads) == 2  # too old: read again
+
+
+def test_mangled_links_are_unknown_not_an_error():
+    import main
+
+    main._hits.clear()
+    c = TestClient(main.app, raise_server_exceptions=False)
+    assert c.get("/api/driver/%C3%A9").status_code == 404 and c.get("/api/track/%C3%A9").status_code == 404
+    main._hits.clear()
+
+
+def test_ten_driver_phones_behind_one_address_can_all_poll():
+    import main
+
+    assert main.LIMITS["lookup"][0] >= 10 * main.LIMITS["lookup"][1] / 15
+
+
+def test_the_drill_runs_the_real_loop_without_touching_the_operation(monkeypatch):
+    import main
+    import ops
+
+    main._hits.clear()
+    _sign_in_on(monkeypatch)  # a judge is not signed in
+    _fake_router(monkeypatch)
+    ops.add_report({"summary": "real", "hazards": [], "needs": [_need("Porur", "food", 33)]})
+    agent.add_lesson("real lesson")
+    before, mem = ops.load(), agent.load_memory()
+    c = TestClient(main.app)
+    frames = c.post("/api/drill").json()["frames"]
+    assert ops.load() == before and agent.load_memory() == mem and ops._skew.get() == 0
+    assert [f["at"] for f in frames] == sorted(f["at"] for f in frames)
+    titles = [f["title"] for f in frames]
+    for t in ("The same need again", "The agent proposes a wave", "A second source confirms it", "A delivery fails",
+              "The agent plans again by itself", "End of the drill"):
+        assert t in titles
+    assert any(r["rev"] > 1 for f in frames for r in f["ops"]["routes"])  # a truck really was rerouted
+    last = frames[-1]
+    assert last["summary"]["waiting"] == 0 and last["summary"]["trucks_out"] == 0 and last["memory"]["field"]["lessons"]
+    text = str(frames)
+    assert "real lesson" not in text and "Porur" not in str(last["ops"]["incidents"]) and "'token'" not in text
+    total = sum(sum(d["stock"].values()) for d in last["ops"]["depots"])
+    assert total == 3 * 4 * ops.OPS_STOCK - last["summary"]["units_delivered"]
+    assert [c.post("/api/drill").status_code for _ in range(6)][-1] == 429
+    main._hits.clear()

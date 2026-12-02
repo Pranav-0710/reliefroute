@@ -187,7 +187,7 @@ async function flush() {
       busy = false; retryDelay = 0; retryAt = 0;
       outboxDrop(item);
       if (r.ok) {
-        const next = { truck: out.truck, depot: out.depot, route: out.route, hazards: out.hazards };
+        const next = { version: out.version, truck: out.truck, depot: out.depot, route: out.route, hazards: out.hazards };
         noteReroute(next);
         state = next;
         saved.set(CACHE, state);
@@ -412,7 +412,10 @@ async function load() {
       show("bad", "<h2>This driver link is not active</h2><p>A new operation gives every truck a new link. Ask the coordinator for yours.</p>");
       online = true; setNet(); return;
     }
+    if (r.status === 429) { online = true; setNet(); flush(); return; }  // asked too often, not "no signal": keep what is on screen
     if (!r.ok) throw new Error(body.detail || `Server error ${r.status}`);
+    // another server may answer with what it read seconds ago: never go back behind this phone's own update
+    if (state && body.version < state.version && Date.now() - lastOk < 10000) { flush(); return; }
     online = true; lastOk = Date.now();
     const changed = JSON.stringify(body) !== JSON.stringify(state);
     const rerouted = state && state.route && body.route && (body.route.rev || 1) > (state.route.rev || 1);

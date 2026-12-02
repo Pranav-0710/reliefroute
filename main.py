@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 import agent
 import auth
 import autopilot
+import drill
 import mcp_server
 import ops
 import roads
@@ -50,7 +51,9 @@ STATIC = Path(__file__).parent / "static"
 # of a public deployment; not a substitute for authentication.
 LIMITS = {"dispatch": (8, 600), "train": (60, 600), "mcp": (10, 600), "reset": (5, 600),  # (requests, seconds)
           "report": (12, 600), "wave": (30, 600), "sitrep": (6, 600), "driver": (120, 600), "admin": (60, 600),
-          "tick": (240, 600), "lookup": (120, 600)}
+          "tick": (240, 600),
+          "lookup": (900, 600),  # one driver page polls 40 times in 10 minutes, and a camp or carrier shares an address
+          "drill": (6, 600)}
 MCP_COSTLY_TOOLS = {"dispatch_relief", "parse_field_report", "train_agent"}
 _hits: dict[tuple[str, str], list[float]] = {}
 _hits_lock = threading.Lock()
@@ -143,7 +146,7 @@ def healthz():
 def metrics(request: Request):
     """Counts and the stock forecast, without places or links: safe to show anyone."""
     check_rate(request, "lookup")
-    return ops.metrics(ops.load())
+    return ops.metrics(ops.load(ops.POLL_AGE_S))
 
 
 @app.get("/api/ops/export")
@@ -206,15 +209,15 @@ def scenario():
     return agent.preview()
 
 
-def _memory_out(request: Request):
-    mem = agent.load_memory()
+def _memory_out(request: Request, max_age=0):
+    mem = agent.load_memory(max_age)
     return {**(mem if is_coordinator(request) else agent.public_memory(mem)),
             "live_choice": agent.choose_live_strategy(mem)}  # what the next live wave would use, and why
 
 
 @app.get("/api/memory")
 def memory(request: Request):
-    return _memory_out(request)
+    return _memory_out(request, max_age=15)
 
 
 @app.post("/api/memory/reset")
@@ -274,7 +277,14 @@ async def submit_report(request: Request, text: str = Form(""), source: str = Fo
 
 @app.get("/api/ops")
 def ops_state(request: Request):
-    return _ops_out(ops.load(), request)
+    return _ops_out(ops.load(ops.POLL_AGE_S), request)
+
+
+@app.post("/api/drill")
+def run_drill(request: Request):
+    """The whole loop on a sandbox operation, for anyone: nothing real is read or changed."""
+    check_rate(request, "drill")
+    return drill.run()
 
 
 @app.post("/api/ops/wave")
@@ -406,7 +416,7 @@ def agent_caller(request: Request) -> str:
     """A coordinator, or an external scheduler that knows AGENT_TICK_SECRET (so the agent keeps working
     while no console is open)."""
     secret, given = os.getenv("AGENT_TICK_SECRET", ""), request.headers.get("x-agent-secret", "")
-    if secret and given and secrets.compare_digest(given, secret):
+    if secret and given and ops._same(given, secret):
         return "scheduler"
     return coordinator(request)
 
@@ -421,6 +431,7 @@ def set_autopilot(req: AutopilotReq, request: Request, who: str = Depends(coordi
 @app.post("/api/agent/tick")
 def agent_tick(request: Request, who: str = Depends(agent_caller)):
     check_rate(request, "tick")
+    ops.resume_reroutes(ops.load(ops.POLL_AGE_S))
     out = autopilot.tick()
     return {**out, **(_ops_out(ops.load(), request) if out["acted"] else {})}
 
@@ -452,9 +463,11 @@ class StopReq(BaseModel):
 @app.get("/api/driver/{token}")
 def driver_state(token: str, request: Request):
     check_rate(request, "lookup")
-    out = ops.driver_view(token)
+    out = ops.driver_view(token, ops.POLL_AGE_S)
     if out is None:
         raise HTTPException(404, detail="Unknown driver link. Ask the coordinator for your truck's link.")
+    if ops.resume_reroutes(ops.load(ops.POLL_AGE_S)):
+        out = ops.driver_view(token)
     return out
 
 

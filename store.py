@@ -9,10 +9,12 @@ conflict the read-modify-write is retried.
 Configure with FIREBASE_SERVICE_ACCOUNT = the service-account key JSON (raw or base64).
 """
 import base64
+import contextvars
 import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 
 import httpx
 
@@ -21,6 +23,8 @@ SCOPES = ["https://www.googleapis.com/auth/datastore"]
 _file_lock = threading.Lock()
 _auth_lock = threading.Lock()
 _creds = {}  # service-account email -> google.oauth2 credentials
+_seen = {}  # document name -> (read at, JSON text): what this instance last saw, for callers that accept max_age
+_sandbox: contextvars.ContextVar = contextvars.ContextVar("sandbox", default=None)
 
 
 class Conflict(Exception):
@@ -97,16 +101,48 @@ def _file_write(path, data):
 
 
 # ---- public API -------------------------------------------------------------------------
-def read(name, path, default):
-    """Current state of document `name` (or default() if it does not exist yet)."""
+@contextmanager
+def sandbox():
+    """Inside this block every document lives in memory only: a drill runs the real code without touching
+    (or reading) the real operation. Applies to this request alone."""
+    token = _sandbox.set({})
+    try:
+        yield
+    finally:
+        _sandbox.reset(token)
+
+
+def read(name, path, default, max_age=0):
+    """Current state of document `name` (or default() if it does not exist yet).
+
+    max_age: seconds this instance may reuse what it last saw. Pages poll every few seconds and Firestore's
+    free tier has a daily read quota, so polls share reads; anything that decides or writes reads fresh."""
+    box = _sandbox.get()
+    if box is not None:
+        return json.loads(box[name]) if name in box else default()
     info = _service_account()
-    data = _fs_read(info, name)[0] if info else _file_read(path)
-    return data if isinstance(data, dict) else default()
+    if not info:
+        data = _file_read(path)
+        return data if isinstance(data, dict) else default()
+    seen = _seen.get(name)
+    if max_age and seen and time.monotonic() - seen[0] < max_age:
+        return json.loads(seen[1])
+    data = _fs_read(info, name)[0]
+    if not isinstance(data, dict):
+        return default()
+    _seen[name] = (time.monotonic(), json.dumps(data))
+    return data
 
 
 def update(name, path, default, mutate, retries=6):
     """Atomically read-modify-write document `name`. mutate(state) edits state in place; its
     return value is returned. Retries on concurrent writes; the file backend uses a process lock."""
+    box = _sandbox.get()
+    if box is not None:
+        data = json.loads(box[name]) if name in box else default()
+        result = mutate(data)
+        box[name] = json.dumps(data)
+        return result
     info = _service_account()
     if not info:
         with _file_lock:
@@ -121,6 +157,7 @@ def update(name, path, default, mutate, retries=6):
         result = mutate(data)
         try:
             _fs_write(info, name, data, stamp)
+            _seen[name] = (time.monotonic(), json.dumps(data))
             return result
         except Conflict:
             time.sleep(0.05 * (attempt + 1))

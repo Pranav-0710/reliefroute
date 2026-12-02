@@ -51,6 +51,7 @@ flowchart TD
 | `rl/train_policy.py` | Trains the policy with REINFORCE in PyTorch. Only needed offline. |
 | `relief_openenv/` | The simulator wrapped as an OpenEnv environment (typed models, server, client, manifest). |
 | `ops.py` | Live operations: incident queue and duplicate merging, dispatch waves (`plan_wave`, then `commit_wave`), routes, rerouting of trucks on the road, driver updates, resources, tracking, situation reports. |
+| `drill.py` | Plays the operation loop inside `store.sandbox()` (documents in this request's memory only) with a clock that jumps ahead, and returns one frame per step. |
 | `autopilot.py` | Decides when a wave is worth sending; turns it into a proposal or sends it; approval, rejection, expiry and the planning lease. |
 | `roads.py` | Road distance tables and truck routes from a Valhalla server on OpenStreetMap, with hazards as areas to avoid; straight-line fallback. |
 | `auth.py` | Coordinator sign-in: verifies Firebase ID tokens and checks the coordinator list. |
@@ -431,6 +432,13 @@ When a rate limit is hit, the response is HTTP 429 with `Retry-After`. MCP gets 
 | `test_approving_an_older_proposal_does_not_send_a_truck_to_a_request_now_on_hold` | The re-check at dispatch respects a hold set after planning |
 | `test_no_wave_goes_to_a_place_nobody_named_until_a_coordinator_sets_it` | A manual wave leaves it out and says so; a place outside Chennai is refused; a set place dispatches, named or from the nearest area |
 | `test_settling_and_placing_need_a_coordinator` | Both actions return 401 for the public, and settling twice returns 409 |
+| `test_an_expired_proposal_is_planned_again_…`, `test_news_during_planning_…`, `test_worse_reports_supplies_and_trucks_…` | Nothing that should wake the autopilot is lost, and old news does not wake it |
+| `test_overtaken_proposals_are_withdrawn_…` | A manual wave withdraws the proposal; an approval that can send nothing is refused and unlocks nothing |
+| `test_a_route_that_changes_while_…`, `test_unfinished_rerouting_…`, `test_a_dead_router_…`, `test_trucks_beyond_the_limit_…` | Rerouting is retried, resumed and warns everyone; a dead router is asked once |
+| `test_a_hazard_between_two_distant_shape_points_…`, `test_an_old_gps_fix_…` | Crossing is tested on the road line, not its points; rerouting starts from the newest known place |
+| `test_a_phone_far_from_the_place_it_names_…`, `test_intake_keeps_hazards_without_coordinates` | GPS counts only near the named place, and places a hazard that names none |
+| `test_polls_share_firestore_reads_…`, `test_ten_driver_phones_…`, `test_mangled_links_…` | Polls reuse reads and decisions do not; ten phones behind one address can poll; a non-ASCII link is a 404 |
+| `test_the_drill_runs_the_real_loop_…` | Real operation and memory unchanged, a truck rerouted, every unit accounted for, no links in the frames, a rate limit |
 
 ## 12. Live operations
 
@@ -473,7 +481,7 @@ sequenceDiagram
 | `incidents` | `id`, zone, coordinates, item, `requested`, `qty` (still to send), `assigned` (on trucks), `delivered`, urgency, `status` (`waiting`, `en_route`, `delivered`, `closed`), `reports` (merged count), source, `located_by`, `note`, times |
 | `routes` | `id`, wave, truck, depot, `status` (`active`, `done`), strategy, `km`, `minutes`, `source` (`road` or `estimate`), `shape` (road geometry, at most 300 points), `eta_factor`, `rev` (1, plus one per reroute), `reroutes` (time, hazards, km left before and after, stops cut off), `warning` (for the driver), `last_pos` (the truck's last GPS fix), and `stops` (`n`, incident, item, `qty`, `eta_raw`, `eta_min`, `eta_at`, `status` (`pending`, `delivered`, `failed`, `blocked`, `skipped`, `unreachable`), `delivered_qty`, `note`, `at`) |
 | `hazards` | `id`, label, coordinates, `radius_km`, source (`console`, `phone`, `driver`), `active`, `verified` (false for a single report), `confirmations` |
-| `autopilot` | `mode` (`off`, `propose`, `auto`), `min_urgency`, `max_wait_min`, `dirty` (a field change worth planning for), `lease_until`, `last_plan_at`, `considered` (incidents already planned for), `approved` (count) |
+| `autopilot` | `mode` (`off`, `propose`, `auto`), `min_urgency`, `max_wait_min`, `dirty` (a change worth planning for), `taking` (the change the current plan is made for), `lease_until`, `lease_id`, `last_plan_at`, `considered` (incidents already planned for), `approved` (count) |
 | `proposals` | The last 20: `id`, times, `expires_at`, `trigger`, `status` (`pending`, `approved`, `rejected`, `expired`, `withdrawn`), strategy and its reason, the planned routes (geometry dropped once decided), who decided and why |
 | `reports` | One per field report: tracking `token`, time, source, the incidents it created or merged into |
 | `waves`, `restocks`, `log` | History, incoming supplies, and an activity log of who did what |
@@ -522,14 +530,14 @@ A coordinator can also recall a route; its unvisited stops are `skipped` and ret
 1. **Where is the truck?** Its `last_pos`, else the last stop it reached, else its depot. A point inside an avoided area is skipped: the router cannot start there, and the truck has to turn back out of it.
 2. **Does the rest of the route cross the new hazard?** For a road route, any point of its geometry from the point nearest the truck onwards within the hazard's radius plus 0.1 km. For an estimated route, any straight leg from the truck through the remaining stops. A hazard that covers a stop itself cannot be routed around; the driver gets a warning instead.
 3. **New route.** The router is asked for a road route from the truck through the remaining stops, around every confirmed hazard. If it answers that no path exists, each stop is tried on its own: stops it cannot reach are marked `unreachable`, their quantity goes back to the incident's `qty`, and their cargo stays on the truck until the route closes. If no stop is left, the route closes.
-4. **Commit.** One atomic update, only if the route is still active, its `rev` unchanged and its pending stops the same. Pending stops get new leg distances, `eta_raw` and `eta_at` (now plus the new drive time, times `eta_factor`); the route gets the new geometry and `rev + 1`, and the change is logged. If the router could not answer, the route is kept and `warning` tells the driver to drive around the hazard.
+4. **Commit.** One atomic update, only if the route is still active, its `rev` unchanged and its pending stops the same. Pending stops get new leg distances, `eta_raw` and `eta_at` (now plus the new drive time, times `eta_factor`); the route gets the new geometry and `rev + 1`, and the change is logged. If the router could not answer, the route is kept and `warning` tells the driver to drive around the hazard. If the route changed meanwhile, the new road is computed again from fresh data, up to 3 times.
 
-At most 5 routes are rerouted per hazard. The driver's page compares `rev` on every refresh: when it grows, it vibrates, shows **Route changed** with the extra distance and any stops cut off, and redraws the map. Stops cut off this way are not held against the strategy.
+At most 5 routes are rerouted at once, and after one router failure the remaining trucks are warned without asking it again. Each confirmed hazard stays in `reroute_pending` until every route is done; `resume_reroutes` (called from drivers' polls and agent ticks, claimed with a conditional write) tries again after 60 seconds, at most 5 times. Clearing a hazard also removes the warnings about it. The driver's page compares `rev` on every refresh: when it grows, it vibrates, shows **Route changed** with the extra distance and any stops cut off, and redraws the map. Stops cut off this way are not held against the strategy.
 
 **Autopilot** (`autopilot.py`). `tick()` first reads the operation and decides, without writing, whether a wave is due (`should_plan`):
 - never when the mode is `off`, a proposal is pending, another instance holds the lease, or the last plan was under 2 minutes ago
 - never without a waiting request with a known place, or without a free truck
-- yes when `dirty` is set (a truck came back, a stop failed or was blocked, a stop was cut off), when there is an urgent request (urgency ≥ `min_urgency`, default 4) it has not planned for yet, or when a request has waited `max_wait_min` (default 30) and the last plan is that old. Other requests are batched.
+- yes when `dirty` is set (a truck came back, a stop failed or was blocked, a stop was cut off, supplies or a truck arrived while someone waits, an urgent request got worse), when a proposal expired unanswered, when there is an urgent request (urgency ≥ `min_urgency`, default 4) it has not planned for yet, or when a request has waited `max_wait_min` (default 30) and the last plan is that old. Other requests are batched.
 
 When a wave is due, it claims a 90-second lease with a conditional write (the same mechanism that protects every update, so two instances cannot both claim it), runs `plan_wave` without requests whose place is unknown, then, in the same write that saves the result, re-checks that the mode has not changed and the lease is still its own (otherwise the plan is dropped):
 - in `propose` mode stores a proposal that expires after 10 minutes. Approving runs `commit_wave` with the stored plan; the proposal is marked approved inside the same atomic write, so a double click or two coordinators cannot send two waves. Rejecting stores the reason, restarts the cool-down, and adds the reason to the lessons the Gemini planner reads.
@@ -555,6 +563,10 @@ Ticks come from the coordinator console every 15 seconds while it is open, or fr
 The larger requested quantity and the higher urgency win, a GPS position improves a guessed one, and `reports` counts the reports. The reporter is told their report was added to an existing request, and their tracking link follows it.
 
 **Tracking** (`/track/<token>`) shows a reporter only the incidents from their own report: received, truck on the way (with the earliest ETA), delivered, and whether an earlier truck could not get through.
+
+A change that arrives while the agent plans stays in `dirty` for the next plan. The change being planned for is kept in `taking` until the result is saved, so a server that dies does not lose it. A coordinator's wave or a mode change withdraws pending proposals, and approving a proposal of which nothing can be sent any more is refused, logs no wave and does not count towards auto mode.
+
+**Shared reads.** `store.read(max_age=…)` lets polling endpoints reuse what this instance read or wrote in the last 4 seconds (15 for memory). Decisions and writes never use it. Because another instance may therefore answer with a slightly older state, the console and the driver page ignore a lower `version` than the one on screen for up to 10 seconds.
 
 **Storage and several instances** (`store.py`). With `FIREBASE_SERVICE_ACCOUNT` set, the operation and memory are Firestore documents (`reliefroute/ops`, `reliefroute/memory`, one string field `json`), read and written over the Firestore REST API with a service-account token.
 - Every write carries the `updateTime` from its read as a precondition (`currentDocument.exists=false` for the first write).

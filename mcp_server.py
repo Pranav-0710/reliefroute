@@ -55,7 +55,7 @@ def _call(name, args):
         episodes, _ = agent.train(max(1, min(5, int(args.get("episodes", 1)))))
         return {"episodes": episodes}
     if name == "get_operation":
-        st = ops.load()
+        st = ops.load(ops.POLL_AGE_S)
         return {"summary": ops.summary(st),
                 "waiting": [{k: i[k] for k in ("id", "zone", "item", "qty", "urgency")}
                             for i in st["incidents"] if i["qty"] > 0 and not i["closed"]],
@@ -63,7 +63,7 @@ def _call(name, args):
                             "stops": [{k: s[k] for k in ("zone", "item", "qty", "status", "eta_min")} for s in r["stops"]]}
                            for r in st["routes"] if r["status"] == "active"],
                 "hazards": [h["label"] for h in st["hazards"] if h["active"]]}
-    mem = agent.public_memory(agent.load_memory())
+    mem = agent.public_memory(agent.load_memory(15))
     return {"lessons": mem["lessons"], "policy": mem["bandit"], "episodes": mem["episodes"][-20:]}
 
 

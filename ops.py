@@ -16,11 +16,13 @@ Coordinators manage depots, trucks and incoming supplies at runtime.
 State is one JSON document, "ops", in Firestore when configured (shared by every server instance) or
 a local file; every change is an atomic read-modify-write through store.update.
 """
+import contextvars
 import copy
 import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import time
 
@@ -49,14 +51,20 @@ AGE_STEP_MIN = 60  # a waiting request counts one urgency level higher for every
 FORECAST_WINDOW_H = 6  # demand is measured over the last few hours
 ARCHIVE = {"incidents": 0, "delivered": 0, "units_delivered": 0, "waves": 0}
 BLOCKED_RADIUS_KM = 0.5
+GPS_FAR_KM = 4.0  # a phone further than this from the place its report names is reporting for somewhere else
 CONFIRM_KM = 1.0  # a second report of a hazard this close confirms the first
 OUTCOMES = ("delivered", "failed", "blocked")
 GAVE_UP = ("skipped", "unreachable")  # stops the server closed without hearing from the driver
 NO_ROUTER = "road routing is switched off"
 MAX_REROUTES = 5  # trucks rerouted per new hazard; the rest keep their route and see the hazard on the map
 REROUTE_MARGIN_KM = 0.1
+REROUTE_TRIES = 3  # a route that changes while its new road is computed is computed again
+RESUME_AFTER_S = 60  # rerouting that a timeout, a crash or a dead router left unfinished is picked up again
+RESUME_TRIES = 5
+POLL_AGE_S = 4  # polling pages may share what this instance read up to this long ago
 AUTOPILOT = {"mode": "off", "min_urgency": 4, "max_wait_min": 30, "dirty": None, "lease_until": 0,
-             "lease_id": None, "last_plan_at": 0, "considered": [], "approved": 0}  # see autopilot.py
+             "lease_id": None, "taking": None, "last_plan_at": 0, "considered": [], "approved": 0}  # see autopilot.py
+_skew: contextvars.ContextVar = contextvars.ContextVar("skew", default=0)  # seconds a drill is ahead of the clock
 
 
 class OpsError(Exception):
@@ -72,7 +80,12 @@ def _token():
 
 
 def _now():
-    return int(time.time())
+    return int(time.time()) + _skew.get()
+
+
+def _same(a, b):
+    """Constant-time comparison that also takes non-ASCII input (a mangled link is unknown, not an error)."""
+    return secrets.compare_digest(a.encode(), b.encode())
 
 
 def _new_truck(truck_id, depot_id, capacity=TRUCK_CAPACITY):
@@ -116,8 +129,9 @@ def _update(mutate):
     return store.update("ops", _path(), new_state, guarded)
 
 
-def load():
-    st = store.read("ops", _path(), new_state)
+def load(max_age=0):
+    """max_age: only for pages that poll (see store.read). Everything that decides or writes reads fresh."""
+    st = store.read("ops", _path(), new_state, max_age)
     return _fill(st) if st.get("schema") == SCHEMA else _update(lambda s: s)
 
 
@@ -180,12 +194,39 @@ def _add_hazard(st, label, lat, lng, radius_km, source, verified=True):
          "verified": verified, "confirmations": 1}
     st["next_hazard"] += 1
     st["hazards"].append(h)
+    if verified:
+        _needs_reroute(st, h["id"])
     return h
+
+
+def _needs_reroute(st, hazard_id):
+    """Routes must avoid this hazard from now on. Remembered until reroute_affected has finished with it, so a
+    request that times out halfway does not leave trucks driving into it (resume_reroutes)."""
+    st.setdefault("reroute_pending", {})[hazard_id] = {"at": _now(), "tries": 0}
 
 
 def _dirty(st, why):
     """Something changed that may make a new wave worth planning (autopilot.py picks it up)."""
     st["autopilot"]["dirty"] = str(why)[:120]
+
+
+def _more_to_send_with(st, why):
+    """New stock or trucks matter to the autopilot only while someone is waiting."""
+    if any(ready_to_send(i) for i in st["incidents"]):
+        _dirty(st, why)
+
+
+def light_plans(plans):
+    """A decided proposal keeps what it was, not its road geometry (keeps the document small)."""
+    return [{**p, "shape": []} for p in plans]
+
+
+def withdraw_proposals(st, why):
+    """A pending proposal that events have overtaken must not block the agent's next one, or be approved."""
+    gone = [p for p in st["proposals"] if p["status"] == "pending"]
+    for p in gone:
+        p.update(status="withdrawn", reason=why, plans=light_plans(p["plans"]))
+    return bool(gone)
 
 
 # ---- field reports ----------------------------------------------------------------------------
@@ -215,7 +256,8 @@ def merged_view(inc):
 
 def add_report(report, source="console", coords=None, actor=None, client=None):
     """Turn an intake result into incidents (or merge it into existing ones) and give the reporter a
-    tracking token. A phone's GPS position overrides guessed coordinates.
+    tracking token. A phone's GPS position is more precise than a place name and replaces its coordinates,
+    unless it is more than GPS_FAR_KM away: then the report is about somewhere else and the named place counts.
 
     A hazard from a report starts unconfirmed: it is shown, but routes only avoid it once a second
     source, a driver or a coordinator confirms it. A second source is another report from another
@@ -227,23 +269,30 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
     def add(st):
         made, merged = [], []
         for n in report["needs"]:
-            lat, lng = gps if gps else (n["lat"], n["lng"])
-            located = "gps" if gps else n.get("located", "report")
-            dup = _duplicate_of(st, n["item"], n["zone"], lat, lng, bool(gps), now, guessed=located == "guess")
+            located = n.get("located", "report")
+            away = _km(gps, (n["lat"], n["lng"])) if gps and located != "guess" else 0
+            here = gps if away <= GPS_FAR_KM else None
+            lat, lng = here or (n["lat"], n["lng"])
+            located = "gps" if here else located
+            dup = _duplicate_of(st, n["item"], n["zone"], lat, lng, bool(here), now, guessed=located == "guess")
             if dup:  # the larger figure wins: two people describing one need must not send two trucks
                 extra = max(0, n["qty"] - dup["requested"])
+                worse = n["urgency"] > dup["urgency"] or extra > 0
                 dup.update(requested=dup["requested"] + extra, qty=dup["qty"] + extra,
                            urgency=max(dup["urgency"], n["urgency"]), reports=dup["reports"] + 1)
-                if gps and dup["located_by"] != "gps":
+                if here and dup["located_by"] != "gps":
                     dup.update(lat=lat, lng=lng, located_by="gps")
                 _set_status(dup)
+                if worse and dup["qty"] > 0 and dup["urgency"] >= st["autopilot"]["min_urgency"]:
+                    _dirty(st, f"{dup['id']} {dup['zone']} got worse: urgency {dup['urgency']}, {dup['qty']} {dup['item']}")
                 merged.append(dup)
                 continue
             inc = {"id": f"I{st['next_id']}", "zone": n["zone"], "lat": lat, "lng": lng, "item": n["item"],
                    "requested": n["qty"], "qty": n["qty"], "assigned": 0, "delivered": 0, "urgency": n["urgency"],
                    "status": "waiting", "closed": False, "source": source, "reports": 1,
                    "summary": str(report.get("summary", ""))[:200], "evidence": str(n.get("evidence", ""))[:200],
-                   "note": "location unknown: check before dispatching" if located == "guess" else "",
+                   "note": "location unknown: check before dispatching" if located == "guess" else
+                           f"reported from a phone {away:.0f} km away" if away > GPS_FAR_KM else "",
                    "located_by": located, "reported_at": now, "delivered_at": None}
             st["next_id"] += 1
             st["incidents"].append(inc)
@@ -252,8 +301,8 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
         who = hashlib.sha256((st.setdefault("client_salt", _token()) + client).encode()).hexdigest()[:16] if client else None
         earlier = _active_hazards(st)
         for h in report.get("hazards", []):
-            here = (h["lat"], h["lng"])
-            if not _in_chennai(*here) or any(_km((x["lat"], x["lng"]), here) <= CONFIRM_KM for x in hazards):
+            here = (h["lat"], h["lng"]) if h["lat"] is not None else gps  # "the road here is flooded"
+            if not here or not _in_chennai(*here) or any(_km((x["lat"], x["lng"]), here) <= CONFIRM_KM for x in hazards):
                 continue  # outside the area, or this report naming one hazard twice
             near = next((x for x in earlier if _km((x["lat"], x["lng"]), here) <= CONFIRM_KM), None)
             if near:  # the same hazard reported again
@@ -263,10 +312,11 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
                 near.setdefault("reporters", []).extend([who] if who else [])
                 if not near.get("verified", True):
                     near["verified"] = True
+                    _needs_reroute(st, near["id"])
                     confirmed.append(near["id"])
                     _log(st, actor or source, f"{near['id']} confirmed by a second report: routes now avoid it")
                 continue
-            new = _add_hazard(st, h.get("label", "Reported hazard"), h["lat"], h["lng"], 0.8, source, verified=False)
+            new = _add_hazard(st, h.get("label", "Reported hazard"), *here, 0.8, source, verified=False)
             new["reporters"] = [who] if who else []
             hazards.append(new)
         st["reports"] = (st["reports"] + [{"token": track, "at": now, "source": source,
@@ -283,8 +333,8 @@ def add_report(report, source="console", coords=None, actor=None, client=None):
 
 def track_view(token):
     """What a reporter may see about their own report."""
-    st = load()
-    rep = next((r for r in st["reports"] if secrets.compare_digest(r["token"], token)), None)
+    st = load(POLL_AGE_S)
+    rep = next((r for r in st["reports"] if _same(r["token"], token)), None)
     if not rep:
         return None
     out = []
@@ -469,7 +519,10 @@ def commit_wave(planned, actor, heals, hook=None):
 def run_wave(actor="console"):
     """Plan one wave over every waiting incident with the idle trucks, then send each truck out."""
     heals = []
-    return commit_wave(plan_wave(load(), heals), actor, heals)
+
+    def overtakes(st, wave):
+        withdraw_proposals(st, f"wave {wave['n']} was sent")
+    return commit_wave(plan_wave(load(), heals), actor, heals, hook=overtakes)
 
 
 def _prune(st):
@@ -546,17 +599,17 @@ def _learn(outcome):
 
 
 def _by_token(st, token):
-    return next((t for t in st["trucks"] if secrets.compare_digest(t["token"], token)), None)
+    return next((t for t in st["trucks"] if _same(t["token"], token)), None)
 
 
-def driver_view(token):
-    st = load()
+def driver_view(token, max_age=0):
+    st = load(max_age)
     t = _by_token(st, token)
     if not t:
         return None
     route = _find(st["routes"], "id", t["route_id"]) if t["route_id"] else None
     depot = _find(st["depots"], "id", t["depot_id"])
-    return {"truck": {k: t[k] for k in ("id", "capacity", "status", "depot_id")},
+    return {"version": st["version"], "truck": {k: t[k] for k in ("id", "capacity", "status", "depot_id")},
             "depot": {k: depot[k] for k in ("id", "name", "lat", "lng")}, "route": route,
             "hazards": [{k: v for k, v in h.items() if k != "reporters"} for h in _active_hazards(st)]}
 
@@ -659,8 +712,8 @@ def driver_update(token, stop_n, outcome, qty=None, note="", coords=None, route_
         inc = _find(st["incidents"], "id", stop["incident_id"])
         now = _now()
         gps = coords if coords and _in_chennai(*coords) else None
-        if gps:  # where the truck is: rerouting starts here
-            route["last_pos"] = [round(gps[0], 5), round(gps[1], 5)]
+        # where the truck is: rerouting starts here. Without GPS an older fix is out of date: the stop itself is nearer
+        route["last_pos"] = [round(gps[0], 5), round(gps[1], 5)] if gps else None
         hazard = None
         if outcome == "delivered":
             dq = stop["qty"] if qty is None else max(0, min(stop["qty"], int(qty)))
@@ -733,10 +786,10 @@ def _crosses(route, origin, pending, h):
         return "stop"
     reach = h["radius_km"] + REROUTE_MARGIN_KM
     shape = route.get("shape") or []
+    pts = [origin] + [(s["lat"], s["lng"]) for s in pending]
     if route["source"] == "road" and len(shape) > 1:
         i = min(range(len(shape)), key=lambda k: _km(origin, shape[k]))  # only the part still ahead
-        return any(_km(p, centre) <= reach for p in shape[i:])
-    pts = [origin] + [(s["lat"], s["lng"]) for s in pending]
+        pts = shape[i:] if i < len(shape) - 1 else shape[-2:]
     return any(_segment_hits(a, b, {**h, "radius_km": reach}) for a, b in zip(pts, pts[1:]))
 
 
@@ -775,13 +828,16 @@ def _commit_reroute(route_id, rev, pending_ns, plan, crossing, at_stop, actor):
             raise OpsError(f"{route_id} changed while a new route was computed; it keeps its current one")
         warn = f"{', '.join(at_stop)} reported at one of your stops: approach with care." if at_stop else None
         if not crossing:
+            if route["warning"] == warn:
+                return {"route": route_id, "changed": False, "warning": warn, "closed": None}
             route["warning"] = warn
             _log(st, actor, f"{route_id}: driver warned about {', '.join(at_stop)} at a stop")
             return {"route": route_id, "changed": False, "warning": warn, "closed": None}
         if "error" in plan:
-            route["warning"] = f"{', '.join(crossing)} reported on your way and no new route could be computed: " \
-                               f"drive around it."
-            _log(st, actor, f"{route_id}: could not reroute around {', '.join(crossing)} ({plan['error']}); driver warned")
+            warn = f"{', '.join(crossing)} reported on your way and no new route could be computed: drive around it."
+            if route["warning"] != warn:
+                _log(st, actor, f"{route_id}: could not reroute around {', '.join(crossing)} ({plan['error']}); driver warned")
+            route["warning"] = warn
             return {"route": route_id, "changed": False, "warning": route["warning"], "closed": None,
                     "heal": f"Reroute of {route_id} failed ({plan['error']}) -> driver warned, route unchanged"}
         pending = {s["n"]: s for s in route["stops"] if s["status"] == "pending"}
@@ -827,43 +883,84 @@ def _commit_reroute(route_id, rev, pending_ns, plan, crossing, at_stop, actor):
     return _update(upd)
 
 
+def _reroute_one(route_id, hazard_ids, actor, error):
+    """Reroute one truck around the hazards if its way crosses them, on fresh data each try. error: why no new
+    road can be computed for it (its driver is warned instead). None when nothing had to change."""
+    for attempt in range(REROUTE_TRIES):
+        st = load()
+        route = _find(st["routes"], "id", route_id)
+        pending = [s for s in route["stops"] if s["status"] == "pending"] if route and route["status"] == "active" else []
+        if not pending:
+            return None
+        hazards = _routing_hazards(st)
+        origin = _origin(st, route, hazards)
+        hits = {h["id"]: _crosses(route, origin, pending, h) for h in hazards}
+        crossing = [k for k, v in hits.items() if v is True and k in hazard_ids]
+        at_stop = [k for k, v in hits.items() if v == "stop"]  # every one of them: a reroute must not drop an older warning
+        if not crossing and not any(k in hazard_ids for k in at_stop):
+            return None
+        plan = ({"error": error} if error else _replan(origin, pending, hazards)) if crossing else {}
+        try:
+            res = _commit_reroute(route_id, route.get("rev", 1), [s["n"] for s in pending], plan, crossing, at_stop, actor)
+            return {**res, "error": plan.get("error")}
+        except OpsError:  # the driver recorded a stop meanwhile: the new route would start from the wrong place
+            if attempt == REROUTE_TRIES - 1:
+                raise
+
+
 def reroute_affected(hazard_ids, actor="agent"):
     """After a road is confirmed blocked, every truck on the road whose remaining route crosses it gets a
     new road route around it, starting where it is; stops no road reaches any more go back to the queue.
+    What could not be finished stays in reroute_pending for resume_reroutes.
     Returns {"rerouted": [per route], "heals": [...], "learned": [outcomes of routes that ended]}."""
     out = {"rerouted": [], "heals": [], "learned": []}
     if not hazard_ids:
         return out
-    st = load()
-    hazards = _routing_hazards(st)
-    new = [h for h in hazards if h["id"] in hazard_ids]
-    for route in [r for r in st["routes"] if r["status"] == "active"]:
-        pending = [s for s in route["stops"] if s["status"] == "pending"]
-        if not pending or not new:
-            continue
-        origin = _origin(st, route, hazards)
-        hits = {h["id"]: _crosses(route, origin, pending, h) for h in new}
-        crossing = [k for k, v in hits.items() if v is True]
-        at_stop = [k for k, v in hits.items() if v == "stop"]
-        if not crossing and not at_stop:
-            continue
-        if crossing and len(out["rerouted"]) >= MAX_REROUTES:
-            out["heals"].append(f"More than {MAX_REROUTES} routes cross {', '.join(crossing)} -> {route['id']} keeps "
-                                f"its route; its driver sees the hazard on the map")
-            continue
-        plan = _replan(origin, pending, hazards) if crossing else {}
+    unfinished, down = False, None
+    for route_id in [r["id"] for r in load()["routes"] if r["status"] == "active"]:
+        error = down or ("too many trucks to reroute at once" if len(out["rerouted"]) >= MAX_REROUTES else None)
         try:
-            res = _commit_reroute(route["id"], route.get("rev", 1), [s["n"] for s in pending], plan, crossing,
-                                  at_stop, actor)
-        except OpsError as e:
-            out["heals"].append(str(e))
+            res = _reroute_one(route_id, hazard_ids, actor, error)
+        except Exception as e:  # the hazard is recorded either way; one truck's trouble must not stop the others
+            out["heals"].append(f"Reroute of {route_id} not finished ({str(e)[:70]}) -> tried again in a minute")
+            unfinished = True
             continue
+        if not res:
+            continue
+        failed = res.pop("error")
+        if failed and failed != NO_ROUTER:
+            unfinished = True
+            down = down or (None if error else failed)  # do not wait for the same dead router once per truck
         if res.get("heal"):
             out["heals"].append(res.pop("heal"))
         if res["closed"]:
             out["learned"].append(_learn(res["closed"]))
         out["rerouted"].append(res)
+
+    def finish(st):
+        todo = st.get("reroute_pending", {})
+        for k in [k for k in hazard_ids if k in todo]:
+            todo[k] = {"at": _now(), "tries": todo[k]["tries"] + 1}
+            if not unfinished or todo[k]["tries"] >= RESUME_TRIES:
+                del todo[k]
+    if any(k in load().get("reroute_pending", {}) for k in hazard_ids):
+        _update(finish)
     return out
+
+
+def resume_reroutes(st):
+    """Finish rerouting that an earlier request left undone. Called from drivers' polls and the agent's tick with
+    the state they just read; the claim keeps two of them from doing the same work."""
+    due = [k for k, v in st.get("reroute_pending", {}).items() if _now() - v["at"] >= RESUME_AFTER_S]
+    if not due:
+        return None
+
+    def claim(st):
+        mine = [k for k in due if _now() - st.get("reroute_pending", {}).get(k, {"at": _now()})["at"] >= RESUME_AFTER_S]
+        for k in mine:
+            st["reroute_pending"][k]["at"] = _now()
+        return mine
+    return reroute_affected(_update(claim))
 
 
 def recall_route(route_id, actor="console"):
@@ -913,6 +1010,7 @@ def add_truck(depot_id, capacity, actor="console"):
             n += 1
         t = _new_truck(f"{depot_id}-T{n}", depot_id, capacity)
         st["trucks"].append(t)
+        _more_to_send_with(st, f"truck {t['id']} was added")
         _log(st, actor, f"Added truck {t['id']} ({capacity} units)")
         return t
     return _update(add)
@@ -931,6 +1029,8 @@ def set_truck(truck_id, capacity=None, in_service=None, actor="console"):
             if t["status"] == "on_route":
                 raise OpsError(f"{truck_id} is on a route; recall it first.")
             t["status"] = "idle" if in_service else "out_of_service"
+            if in_service:
+                _more_to_send_with(st, f"{truck_id} is back in service")
         _log(st, actor, f"Updated truck {truck_id}: {t['capacity']} units, {t['status'].replace('_', ' ')}")
         return t
     return _update(upd)
@@ -949,6 +1049,7 @@ def restock(depot_id, item, qty, note="", actor="console"):
         if not d:
             raise OpsError(f"No depot {depot_id}.")
         d["stock"][item] = d["stock"].get(item, 0) + qty
+        _more_to_send_with(st, f"{depot_id} got {qty} {item}")
         st["restocks"] = (st["restocks"] + [{"at": _now(), "depot_id": depot_id, "item": item, "qty": qty,
                                              "note": str(note)[:80], "by": actor or "console"}])[-200:]
         _log(st, actor, f"Restocked {depot_id}: +{qty} {item}" + (f" ({note})" if note else ""))
@@ -963,6 +1064,7 @@ def confirm_hazard(hazard_id, actor="console"):
         if not h or not h["active"] or h.get("verified", True):
             raise OpsError(f"{hazard_id} is not an unconfirmed hazard.")
         h["verified"] = True
+        _needs_reroute(st, hazard_id)
         _log(st, actor, f"Confirmed {hazard_id} ({h['label']}): routes now avoid it")
         return h
     return _update(upd)
@@ -974,6 +1076,10 @@ def clear_hazard(hazard_id, actor="console"):
         if not h or not h["active"]:
             raise OpsError(f"{hazard_id} is not an active hazard.")
         h["active"] = False
+        for r in st["routes"]:
+            named = set(re.findall(r"\bH\d+\b", r.get("warning") or ""))
+            if named and all(not x["active"] for x in st["hazards"] if x["id"] in named):
+                r["warning"] = None  # nothing it warned about is left
         _log(st, actor, f"Cleared {hazard_id} ({h['label']}): road reopened")
         return h
     return _update(upd)
@@ -1008,6 +1114,7 @@ def view(st, coordinator):
     out = copy.deepcopy(st)
     out["reports"] = [{k: r[k] for k in ("at", "source", "incidents")} for r in out["reports"][-50:]]
     out.pop("client_salt", None)
+    out.pop("reroute_pending", None)
     for h in out["hazards"]:
         h.pop("reporters", None)
     if coordinator:
