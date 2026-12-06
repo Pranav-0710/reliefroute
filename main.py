@@ -53,6 +53,7 @@ STATIC = Path(__file__).parent / "static"
 LIMITS = {"dispatch": (8, 600), "train": (60, 600), "mcp": (10, 600), "reset": (5, 600),  # (requests, seconds)
           "report": (12, 600), "wave": (30, 600), "sitrep": (6, 600), "driver": (120, 600), "admin": (60, 600),
           "tick": (240, 600),
+          "nudge": (60, 600),  # field pages wake the agent; it plans at most once per cool-down whoever asks
           "lookup": (900, 600),  # one driver page polls 40 times in 10 minutes, and a camp or carrier shares an address
           "drill": (6, 600)}
 MCP_COSTLY_TOOLS = {"dispatch_relief", "parse_field_report", "train_agent"}
@@ -290,7 +291,7 @@ def _report_out(out, report, heals, rerouted, st, request):
     return {"incidents": out["incidents"], "merged": [ops.merged_view(i) for i in out["merged"]], "track": out["track"],
             "track_url": f"/track/{out['track']}", "intake": report, "heals": heals,
             "confirmed": out["confirmed"], "unconfirmed": out["hazards"], "rerouted": rerouted,
-            **_ops_out(st, request)}
+            "wake": _wake(st), **_ops_out(st, request)}
 
 
 @app.get("/api/ops")
@@ -446,6 +447,23 @@ def set_autopilot(req: AutopilotReq, request: Request, who: str = Depends(coordi
     return _ops_out(ops.load(), request)
 
 
+def _wake(st=None) -> bool:
+    """Whether the autopilot has a plan due. Field pages that get wake=true call /api/agent/nudge, so the agent
+    keeps working from field activity alone while no console is open and no scheduler is set up. Reads only."""
+    st = st if st is not None else ops.load(ops.POLL_AGE_S)
+    return autopilot.should_plan(st, ops._now())[0]
+
+
+@app.post("/api/agent/nudge")
+def agent_nudge(request: Request):
+    """One autopilot tick for anyone. Safe in public: a tick only plans when the autopilot's own rules say a plan is
+    due (mode, urgency, waiting time, idle trucks), never twice within the cool-down, and under a lease. The answer
+    says only whether it acted: the plan itself is for coordinators."""
+    check_rate(request, "nudge")
+    ops.resume_reroutes(ops.load(ops.POLL_AGE_S))
+    return {"acted": autopilot.tick()["acted"]}
+
+
 @app.post("/api/agent/tick")
 def agent_tick(request: Request, who: str = Depends(agent_caller)):
     check_rate(request, "tick")
@@ -486,7 +504,7 @@ def driver_state(token: str, request: Request):
         raise HTTPException(404, detail="Unknown driver link. Ask the coordinator for your truck's link.")
     if ops.resume_reroutes(ops.load(ops.POLL_AGE_S)):
         out = ops.driver_view(token)
-    return out
+    return {**out, "wake": _wake()}
 
 
 @app.post("/api/driver/{token}/stops/{n}")
@@ -498,7 +516,7 @@ def driver_stop(token: str, n: int, req: StopReq, request: Request):
     out = ops.driver_update(token, n, req.outcome, req.qty, req.note, coords, req.route_id)
     rr = ops.reroute_affected([out["hazard"]] if out["hazard"] else [])  # a blocked road reroutes every truck behind it
     return {"learned": out["learned"], "closed": bool(out["closed"]), "late": out["late"], "rerouted": rr["rerouted"],
-            **ops.driver_view(token)}
+            "wake": _wake(), **ops.driver_view(token)}
 
 
 @app.get("/api/track/{token}")
@@ -507,7 +525,7 @@ def track_state(token: str, request: Request):
     out = ops.track_view(token)
     if out is None:
         raise HTTPException(404, detail="Unknown tracking link.")
-    return out
+    return {**out, "wake": _wake()}
 
 
 @app.post("/mcp")

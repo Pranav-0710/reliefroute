@@ -184,7 +184,8 @@ const MINE = "reliefroute-my-reports";
 function mine() { try { return JSON.parse(localStorage.getItem(MINE)) || []; } catch { return []; } }
 function saveMine(body) {
   const what = [...body.incidents, ...body.merged].map(i => `${i.zone}: ${i.item}`).join(", ") || "Report";
-  try { localStorage.setItem(MINE, JSON.stringify([{ url: body.track_url, what, at: Date.now() }, ...mine()].slice(0, 10))); } catch {}
+  const others = mine().filter(m => m.url !== body.track_url);  // the page and the service worker may both have sent it
+  try { localStorage.setItem(MINE, JSON.stringify([{ url: body.track_url, what, at: Date.now() }, ...others].slice(0, 10))); } catch {}
   showMine();
 }
 function showMine() {
@@ -211,22 +212,28 @@ function show(cls, html) { $("result").innerHTML = `<div class="card ${cls}">${h
 
 // ---- saved reports: everything is kept on this phone first, so no signal never loses a photo or a voice note --------
 const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
-let db = null;
+let db = null;  // the same database as the service worker's (sw.js): "reports" waiting, "sent" by it while the page was closed
 const openDb = () => db ||= new Promise((ok, bad) => {
-  const r = indexedDB.open("reliefroute", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("reports", { keyPath: "id" });
-  r.onsuccess = () => ok(r.result); r.onerror = () => { db = null; bad(r.error); };
+  const r = indexedDB.open("reliefroute", 2);
+  r.onupgradeneeded = () => ["reports", "sent"].forEach(s => r.result.objectStoreNames.contains(s) || r.result.createObjectStore(s, { keyPath: "id" }));
+  r.onsuccess = () => { r.result.onversionchange = () => { r.result.close(); db = null; }; ok(r.result); };
+  r.onerror = () => { db = null; bad(r.error); };
 });
-async function saved(mode, run) {
-  const tx = (await openDb()).transaction("reports", mode), req = run(tx.objectStore("reports"));
+async function saved(mode, run, store = "reports") {
+  const tx = (await openDb()).transaction(store, mode), req = run(tx.objectStore(store));
   return new Promise((ok, bad) => { tx.oncomplete = () => ok(req.result); tx.onerror = tx.onabort = () => bad(tx.error); });
 }
+// Where the browser offers Background Sync, the service worker sends saved reports even with this page closed
+const SYNC = "serviceWorker" in navigator && "SyncManager" in window;
+const sendLater = () => SYNC && navigator.serviceWorker.ready.then(r => r.sync.register("reports")).catch(() => {});
+const oneAtATime = f => navigator.locks ? navigator.locks.request("reliefroute-reports", f) : f();
+const WHEN = SYNC ? "when there is signal, even if you close this page" : "when there is signal and this page is open";
 const allSaved = () => saved("readonly", s => s.getAll()).catch(() => []);
 const drop = id => saved("readwrite", s => s.delete(id)).catch(() => {});
 
 async function showSaved() {
   const list = await allSaved();
-  $("saved").innerHTML = list.length ? `<h2>Waiting to be sent</h2><p class="hint">Saved on this phone. They are sent when this page is open and there is signal.</p>` +
+  $("saved").innerHTML = list.length ? `<h2>Waiting to be sent</h2><p class="hint">Saved on this phone. They are sent by themselves ${WHEN}.</p>` +
     list.map(r => `<div class="card"><b>${esc((r.text || (r.audio ? "Voice note" : "Photo")).slice(0, 90))}</b>` +
       `<p class="hint">${new Date(r.at).toLocaleString([], { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" })}${r.photo ? " · photo" : ""}${r.audio ? " · voice note" : ""}</p>` +
       `<button type="button" class="discard" data-drop="${esc(r.id)}">Delete this report</button></div>`).join("") : "";
@@ -265,7 +272,15 @@ function clearForm() {
   try { localStorage.removeItem(DRAFT); } catch {}
 }
 
+let nudged = 0;
+function nudge() {  // the answer said a plan is due: wake the agent, which decides for itself whether to act
+  if (Date.now() - nudged < 60000) return;
+  nudged = Date.now();
+  fetch("/api/agent/nudge", { method: "POST", keepalive: true }).catch(() => {});
+}
+
 function received(body) {
+  if (body.wake) nudge();
   const items = body.incidents.map(i => `<li>${esc(i.zone)}: ${i.requested} ${esc(i.item)}, urgency ${i.urgency} of 5${i.located_by === "gps" ? " · placed by your GPS" : ""}</li>`).join("") +
     body.merged.map(i => `<li>${esc(i.zone)}: ${esc(i.item)} was already reported by others (${i.reports} reports); yours is added to it</li>`).join("");
   const n = body.incidents.length + body.merged.length;
@@ -277,23 +292,34 @@ function received(body) {
   $("again").onclick = () => { $("result").innerHTML = ""; window.scrollTo({ top: 0, behavior: smooth() }); $("text").focus(); };
 }
 
+async function takeSent() {  // reports the phone sent by itself while this page was closed
+  const list = await saved("readonly", s => s.getAll(), "sent").catch(() => []);
+  for (const s of list.sort((x, y) => x.at - y.at)) {
+    saveMine(s.body); received(s.body);
+    await saved("readwrite", st => st.delete(s.id), "sent").catch(() => {});
+  }
+}
+
 let sending = false, notBefore = 0;
 async function sendSaved() {  // oldest first, one at a time
+  await takeSent();
   if (sending || !navigator.onLine || Date.now() < notBefore) return;
   sending = true;
   try {
-    for (const rec of (await allSaved()).sort((x, y) => x.at - y.at)) {
-      try {
-        const body = await post(rec);
-        await drop(rec.id); saveMine(body); received(body);
-      } catch (err) {
-        if (err.keep) { notBefore = Date.now() + (err.wait || 30) * 1000; break; }
-        await drop(rec.id);
-        show("bad", `<h2>A saved report was refused</h2><p>${esc(err.message)}</p><p>It said: "${esc(rec.text.slice(0, 200))}". Please write it again.</p>`);
+    await oneAtATime(async () => {
+      for (const rec of (await allSaved()).sort((x, y) => x.at - y.at)) {
+        try {
+          const body = await post(rec);
+          await drop(rec.id); saveMine(body); received(body);
+        } catch (err) {
+          if (err.keep) { notBefore = Date.now() + (err.wait || 30) * 1000; sendLater(); break; }
+          await drop(rec.id);
+          show("bad", `<h2>A saved report was refused</h2><p>${esc(err.message)}</p><p>It said: "${esc(rec.text.slice(0, 200))}". Please write it again.</p>`);
+        }
+        await showSaved();
       }
-      await showSaved();
-    }
-  } finally { sending = false; }
+    });
+  } finally { sending = false; await takeSent(); showSaved(); }
 }
 
 $("form").onsubmit = async e => {
@@ -316,9 +342,9 @@ $("form").onsubmit = async e => {
   } catch (err) {
     if (err.keep && kept) {
       notBefore = Date.now() + (err.wait || 0) * 1000;
-      clearForm();
-      show("warn", `<h2>Saved on this phone</h2><p>${esc(err.message)} Your report${rec.photo || rec.audio ? ", with its photo or voice note," : ""} is sent by itself ` +
-        `when there is signal and this page is open. You can close the page and open it again later.</p>`);
+      clearForm(); sendLater();
+      show("warn", `<h2>Saved on this phone</h2><p>${esc(err.message)} Your report${rec.photo || rec.audio ? ", with its photo or voice note," : ""} is sent ` +
+        `by itself ${WHEN}.${SYNC ? "" : " You can close the page and open it again later."}</p>`);
     } else {
       await drop(rec.id);
       show("bad", `<h2>Not sent</h2><p>${esc(err.message)}</p><p>Your text is still here. Try again.</p>`);

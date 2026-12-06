@@ -4,7 +4,7 @@
 name: Autopilot tick
 on:
   schedule:
-    - cron: "*/5 * * * *" # GitHub's shortest interval; runs can start some minutes late
+    - cron: "*/5 * * * *" # GitHub's shortest interval, but runs start late: here every few hours. Use a real scheduler for a steady clock
   workflow_dispatch:
 permissions: {}
 concurrency: autopilot-tick

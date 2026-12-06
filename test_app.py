@@ -1907,7 +1907,9 @@ def test_the_service_worker_may_serve_the_offline_pages():
 
     r = TestClient(main.app).get("/sw.js")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/javascript") and r.headers["cache-control"] == "no-cache"
-    assert "/api/" not in r.text  # answers with people's data are never kept
+    caching, sending = r.text.split("// ---- saved reports")
+    assert "/api/" not in caching  # answers with people's data are never kept
+    assert "caches" not in sending and "/api/reports" in sending and '"sync"' in sending  # it only sends saved reports
     for page in ("/report", "/driver/app"):
         assert page in r.text and TestClient(main.app).get(page).status_code == 200
 
@@ -1932,3 +1934,32 @@ def test_decisions_carry_their_time_for_the_timeline(monkeypatch):
     ops.close_incident("I2")
     i2 = ops._find(ops.load()["incidents"], "id", "I2")
     assert i2["placed_at"] == i2["closed_at"] == clock[0]
+
+
+def test_field_pages_wake_the_agent_without_a_console_or_scheduler(monkeypatch):
+    import autopilot
+    import main
+    import ops
+
+    main._hits.clear()
+    clock = [4_000_000]
+    monkeypatch.setattr(ops, "_now", lambda: clock[0])
+    c = TestClient(main.app)
+    r = c.post("/api/reports", data={"text": "Urgent: 80 people need water in Adyar", "source": "phone"}).json()
+    assert r["wake"] is False  # the autopilot is off
+    assert c.post("/api/agent/nudge").json() == {"acted": False}
+    autopilot.configure("propose")
+    track = c.get(f"/api/track/{r['track']}").json()
+    assert track["wake"] is True  # an urgent request nobody planned for yet
+    n = c.post("/api/agent/nudge").json()
+    assert n == {"acted": True}  # anyone may wake it, and learns only that it acted
+    st = ops.load()
+    assert [p["status"] for p in st["proposals"]] == ["pending"] and not st["routes"]
+    assert c.post("/api/agent/nudge").json() == {"acted": False}  # a proposal is waiting: no second plan
+    assert c.get(f"/api/track/{r['track']}").json()["wake"] is False
+    token = st["trucks"][0]["token"]
+    assert c.get(f"/api/driver/{token}").json()["wake"] is False
+    main._hits.clear()
+    for _ in range(main.LIMITS["nudge"][0]):
+        c.post("/api/agent/nudge")
+    assert c.post("/api/agent/nudge").status_code == 429

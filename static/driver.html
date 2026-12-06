@@ -186,6 +186,7 @@ async function flush() {
       }
       busy = false; retryDelay = 0; retryAt = 0;
       outboxDrop(item);
+      if (out.wake) nudge();
       if (r.ok) {
         const next = { version: out.version, truck: out.truck, depot: out.depot, route: out.route, hazards: out.hazards };
         noteReroute(next);
@@ -402,6 +403,13 @@ async function keepAwake() {  // a screen that sleeps mid-route makes the driver
   } catch {}
 }
 
+let nudged = 0;
+function nudge() {  // the answer said a plan is due: wake the agent, which decides for itself whether to act
+  if (Date.now() - nudged < 60000) return;
+  nudged = Date.now();
+  fetch("/api/agent/nudge", { method: "POST", keepalive: true }).catch(() => {});
+}
+
 async function load() {
   if (sending) return;
   try {
@@ -414,6 +422,8 @@ async function load() {
     }
     if (r.status === 429) { online = true; setNet(); flush(); return; }  // asked too often, not "no signal": keep what is on screen
     if (!r.ok) throw new Error(body.detail || `Server error ${r.status}`);
+    if (body.wake) nudge();
+    delete body.wake;
     // another server may answer with what it read seconds ago: never go back behind this phone's own update
     if (state && body.version < state.version && Date.now() - lastOk < 10000) { flush(); return; }
     online = true; lastOk = Date.now();
